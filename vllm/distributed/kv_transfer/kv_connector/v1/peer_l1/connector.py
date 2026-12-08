@@ -40,7 +40,7 @@ from .data import PeerHandshake, PeerMetadata
 from .registry import Domain, rebuild_sliding_window_enabled
 from .scheduler import PeerScheduler
 from .stats import PeerL1PromMetrics, PeerL1Stats
-from .worker import PeerWorker
+from .worker import PeerWorker, merge_tp_handshakes
 
 
 def supported_groups(cache: KVCacheConfig) -> tuple[int, ...]:
@@ -145,14 +145,23 @@ class PeerL1Connector(KVConnectorBase_V1, SupportsHMA):
             )
         domain = Domain.from_options(self._kv_transfer_config.kv_connector_extra_config)
         parallel = vllm_config.parallel_config
+        self._tp_size = parallel.tensor_parallel_size
+        # TP ranks pair with the same rank of an equal-TP owner over RDMA; same-
+        # instance IPC between DP ranks still assumes one worker per rank.
+        cross_instance_tp = (
+            self._tp_size > 1
+            and parallel.data_parallel_size == 1
+            and bool(domain.instance_id)
+        )
         if (
-            parallel.tensor_parallel_size != 1
+            (self._tp_size != 1 and not cross_instance_tp)
             or parallel.pipeline_parallel_size != 1
             or parallel.decode_context_parallel_size != 1
             or parallel.prefill_context_parallel_size != 1
         ):
             raise ValueError(
-                "Peer L1 requires TP=PP=DCP=PCP=1; use DP for cache sharing"
+                "Peer L1 requires PP=DCP=PCP=1 and TP=1, or TP>1 with DP=1 "
+                "across instances; use DP for cache sharing"
             )
         if not vllm_config.cache_config.enable_prefix_caching:
             raise ValueError("Peer L1 requires prefix caching")
@@ -186,9 +195,16 @@ class PeerL1Connector(KVConnectorBase_V1, SupportsHMA):
         self, metadata: dict[int, KVConnectorHandshakeMetadata]
     ) -> None:
         assert self._scheduler is not None
-        handshake = metadata[0]
-        assert isinstance(handshake, PeerHandshake)
-        self._scheduler.handshake(handshake)
+        if sorted(metadata) != list(range(self._tp_size)):
+            raise ValueError("Peer L1 requires a memory handshake from every TP rank")
+        handshakes: list[PeerHandshake] = []
+        for tp_rank in range(self._tp_size):
+            handshake = metadata[tp_rank]
+            assert isinstance(handshake, PeerHandshake)
+            handshakes.append(handshake)
+        self._scheduler.handshake(
+            handshakes[0] if self._tp_size == 1 else merge_tp_handshakes(handshakes)
+        )
 
     def get_handshake_metadata(self) -> KVConnectorHandshakeMetadata | None:
         assert self._worker is not None

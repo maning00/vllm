@@ -217,6 +217,12 @@ abort or normal finish can free the request's references. Quarantine belongs to
 the transfer identity, independently of the request, until drain or process exit.
 An elapsed lease or failed status alone is not drain proof.
 
+With TP>1 every TP rank registers its own KV shard and reads it from the owner's
+same TP rank. A rank reports a drained grant instead of releasing it; the
+scheduler releases the grant and frees quarantined rows once every TP rank has
+reported. Each rank also reports its completion watermark every step, because
+the scheduler publishes up to the minimum over the reporting ranks.
+
 After failure, that live admission excludes RDMA sources; source cooldown and the
 quarantine circuit breaker apply independently. Source cleanup uses epoch and
 sequence, so a restarted owner cannot lose a newer grant through stale cleanup.

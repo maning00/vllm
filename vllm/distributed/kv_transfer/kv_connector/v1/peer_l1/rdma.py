@@ -195,9 +195,10 @@ class RdmaReadMover:
         storage: torch.UntypedStorage,
         local: PeerMemory,
         stats: PeerL1Stats,
+        tp_rank: int = 0,
     ):
         self.domain, self.local = domain, local
-        self.storage, self.stats = storage, stats
+        self.storage, self.stats, self.tp_rank = storage, stats, tp_rank
         transport = get_transport(domain.rdma_transport)
         self.transport = transport(storage, domain.host)
         # Keep published registrations even if initialization or shutdown fails.
@@ -217,9 +218,13 @@ class RdmaReadMover:
         if key not in self._sessions:
             if remote.rdma_transport != self.transport.name:
                 raise ValueError("RDMA transport differs from the peer advertisement")
+            # Each TP rank reads its own KV shard from the same rank of the owner.
+            advertisement = (
+                remote.tp_rdma[self.tp_rank] if remote.tp_rdma else remote.rdma
+            )
             plan = RangePlan.pair(remote, self.local)
             self._sessions[key] = RdmaReadSession(
-                self.transport.open(remote.rdma),
+                self.transport.open(advertisement),
                 plan,
                 remote,
                 self.domain.credential,

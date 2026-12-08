@@ -49,6 +49,7 @@ from .session import (
     OwnerGated,
     OwnerTransportError,
     peer_key,
+    release_grant,
 )
 from .stats import PeerL1Stats
 
@@ -134,6 +135,9 @@ class PeerScheduler:
         self.role = self.domain.role
         self.decode_only = self.role == "decode"
         self.rank = config.parallel_config.data_parallel_rank
+        self.tp_size = config.parallel_config.tensor_parallel_size
+        # TP>1: drained receives and how many TP ranks have reported each.
+        self._drained_grants: dict[str, tuple[Grant, int]] = {}
         self.window, self.pin_cap = window, pin_cap
         self.timeout = RPC_TIMEOUT_MS
         self.busy_timeout = BUSY_TIMEOUT_S
@@ -1192,6 +1196,16 @@ class PeerScheduler:
                     len(blocks),
                 )
         for transfer in meta.drained:
+            blocks = self._quarantined.pop(transfer, ())
+            self._pool.free_blocks(blocks)
+            self._quarantine_rows -= len(blocks)
+        for transfer, (grant, count) in meta.drained_grants.items():
+            count += self._drained_grants.pop(transfer, (grant, 0))[1]
+            if count < self.tp_size:
+                self._drained_grants[transfer] = grant, count
+                continue
+            assert self._cleanup is not None
+            release_grant(self._cleanup, grant)
             blocks = self._quarantined.pop(transfer, ())
             self._pool.free_blocks(blocks)
             self._quarantine_rows -= len(blocks)

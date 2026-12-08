@@ -14,7 +14,10 @@ a remote hit must provide enough additional tokens to justify an async load.
 
 - Linux for the native service's eventfd and abstract Unix sockets.
 - A MoE model with prefix caching enabled on every participating worker.
-- TP=PP=DCP=PCP=1; scale with DP and optionally expert parallelism.
+- PP=DCP=PCP=1. Same-instance IPC needs TP=1; scale with DP and optionally
+  expert parallelism. Cross-instance peers (`instance_id` set, DP=1) may use
+  TP>1 when every instance runs the same TP size; TP rank r reads from the
+  owner's TP rank r.
 - Identical weights, tokenizer, position encoding, dtype and KV geometry.
 - A C++17 compiler, pthread, and ninja for the native control service. Set `CXX`
   if needed. PyTorch builds the library at startup under

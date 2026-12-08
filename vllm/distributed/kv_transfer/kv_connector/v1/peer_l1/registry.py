@@ -184,6 +184,7 @@ def compatible(local: PeerMemory, remote: PeerMemory) -> bool:
         and "rdma" in remote.session_kinds
         and remote.rdma
         and local.rdma_transport == remote.rdma_transport
+        and len(local.tp_rdma) == len(remote.tp_rdma)
         and remote.num_blocks > 1
         and remote.epoch > 0
         and math.isfinite(remote.lease_s)

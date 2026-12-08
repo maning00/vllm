@@ -141,11 +141,16 @@ class AsyncReceives:
         release: Callable[[Grant], None],
         stats: PeerL1Stats | None = None,
         retire: Callable[[str], None] | None = None,
+        *,
+        defer_release: bool = False,
     ):
+        """With `defer_release` (TP>1), drained grants are reported, not released."""
         self.release = release
+        self.defer_release = defer_release
         self.reads: dict[str, AsyncRead] = {}
         self.quarantined: dict[str, tuple[int, ...]] = {}
         self.drained: set[str] = set()
+        self.drained_grants: dict[str, tuple[Grant, int]] = {}
         self.failed_peers: set[str] = set()
         self.successful_peers: dict[str, float] = {}
         self.stats = stats
@@ -233,11 +238,15 @@ class AsyncReceives:
                     read.quarantined = True
                 read.reported = True
             if drained:
-                if not read.released:
-                    self.release(read.job.grant)
+                if self.defer_release:
+                    self.drained_grants[identity] = read.job.grant, 1
                     read.released = True
-                if read.quarantined:
-                    self.drained.add(identity)
+                else:
+                    if not read.released:
+                        self.release(read.job.grant)
+                        read.released = True
+                    if read.quarantined:
+                        self.drained.add(identity)
                 if self.retire is not None:
                     self.retire(identity)
                 del self.reads[identity]
@@ -251,7 +260,8 @@ class AsyncReceives:
             self.drained,
             self.failed_peers,
             self.successful_peers,
+            self.drained_grants,
         )
         self.quarantined, self.drained, self.failed_peers = {}, set(), set()
-        self.successful_peers = {}
+        self.successful_peers, self.drained_grants = {}, {}
         return result

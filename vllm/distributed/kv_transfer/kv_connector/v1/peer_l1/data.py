@@ -47,6 +47,9 @@ class PeerMemory:
     role: str = "full"
     layout: str = "LBNHC"
     backing_bytes: int = 0
+    # A TP>1 engine advertises every TP rank's registration, indexed by TP rank;
+    # readers pair ranks, so both sides need the same TP size.
+    tp_rdma: tuple[bytes, ...] = field(default=(), repr=False)
 
 
 @dataclass
@@ -78,10 +81,17 @@ class PeerWorkerMetadata(KVConnectorWorkerMetadata):
     drained: set[str] = field(default_factory=set)
     failed_peers: set[str] = field(default_factory=set)
     successful_peers: dict[str, float] = field(default_factory=dict)
+    # TP>1: receives whose DMA drained, with the number of TP ranks reporting it.
+    # The scheduler releases the grant and any quarantined targets once every
+    # rank has drained, since each rank reads its own shard of the same rows.
+    drained_grants: dict[str, tuple[Grant, int]] = field(default_factory=dict)
 
     def aggregate(self, other: KVConnectorWorkerMetadata) -> "PeerWorkerMetadata":
         if not isinstance(other, PeerWorkerMetadata):
             raise TypeError("Incompatible peer L1 worker metadata")
+        drained_grants = dict(self.drained_grants)
+        for key, (grant, count) in other.drained_grants.items():
+            drained_grants[key] = grant, drained_grants.get(key, (grant, 0))[1] + count
         return PeerWorkerMetadata(
             min(self.completed_step, other.completed_step),
             {**self.quarantined, **other.quarantined},
@@ -94,4 +104,5 @@ class PeerWorkerMetadata(KVConnectorWorkerMetadata):
                 )
                 for key in self.successful_peers.keys() | other.successful_peers.keys()
             },
+            drained_grants,
         )
