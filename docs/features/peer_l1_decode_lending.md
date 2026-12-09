@@ -103,6 +103,9 @@ that eviction preference when a prefill copy disappears. Hints may lag; losing
 the last cached copy costs a later miss. See the [ordering contract](
 ../design/peer_l1_decode_lending.md#free-row-ordering) for the pressure gate and
 its bounds. This is separate from the admission gate for new read grants.
+`decode_eviction_order: false` keeps plain LRU eviction; prefer it when the
+prefill cache turns over faster than decode's, so prefill copies are usually
+gone by the time the next turn asks for them.
 
 ## Metrics
 

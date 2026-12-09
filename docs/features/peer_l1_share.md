@@ -86,6 +86,7 @@ Options belong in `kv_connector_extra_config`:
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `role` | `full` | `decode` only publishes and orders cache rows. |
+| `decode_eviction_order` | `true` | JSON boolean; `false` keeps a `decode` owner on plain LRU eviction while it still publishes rows. Ignored in `full` role. |
 | `instance_id` | Empty | Explicit cross-instance identity; omit for same-instance IPC. |
 | `kv_compatibility_id` | Empty | Shared identifier for compatible model/KV semantics. |
 | `control_host` | Empty | Advertised reachable numeric IP for cross-instance control. |

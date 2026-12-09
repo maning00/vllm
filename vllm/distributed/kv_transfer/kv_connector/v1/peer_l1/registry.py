@@ -56,6 +56,7 @@ class Domain:
     lease_ms: int = RDMA_LEASE_MS
     timeout_s: float = 1.0
     min_gain_pages: int = MIN_GAIN_PAGES
+    decode_eviction_order: bool = True
 
     @classmethod
     def from_options(cls, options: dict[str, Any]) -> "Domain":
@@ -72,6 +73,7 @@ class Domain:
             "protected_cap_blocks",
             "read_timeout_s",
             "rebuild_sliding_window",
+            "decode_eviction_order",
         }
         unknown = options.keys() - allowed
         if unknown:
@@ -85,6 +87,9 @@ class Domain:
                 raise ValueError("Peer shared_secret_env is not set")
         if options.get("control_host") and not secret_env:
             raise ValueError("Peer L1 control_host requires shared_secret_env")
+        eviction_order = options.get("decode_eviction_order", True)
+        if not isinstance(eviction_order, bool):
+            raise ValueError("Peer L1 decode_eviction_order must be a boolean")
         result = cls(
             instance_id=str(options.get("instance_id", "")),
             compatibility_id=str(options.get("kv_compatibility_id", "")),
@@ -100,6 +105,7 @@ class Domain:
                 else None
             ),
             timeout_s=float(options.get("read_timeout_s", 1.0)),
+            decode_eviction_order=eviction_order,
         )
         if result.role not in ("full", "decode"):
             raise ValueError("Peer L1 role must be full or decode")

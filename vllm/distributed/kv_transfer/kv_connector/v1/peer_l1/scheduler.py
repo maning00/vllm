@@ -250,7 +250,7 @@ class PeerScheduler:
             )
         self._manager, self._pool = manager, pool
         pool.lease_guard = self
-        if self.decode_only:
+        if self.decode_only and self.domain.decode_eviction_order:
             self._decode_order = DecodeCacheOrder(
                 pool, self._prefill_copies, self._stats, ORDER_SCAN_BLOCKS
             )

@@ -678,15 +678,28 @@ def test_decode_scheduler_orders_free_periods_and_clears_them_only_on_reset(
         {"read_timeout_s": 0},
         {"read_timeout_s": float("inf")},
         {"rdma_transport": "missing"},
+        {"role": "decode", "decode_eviction_order": "false"},
     ],
 )
 def test_peer_options_reject_unknown_keys_and_invalid_values(adaptive_peer, options):
     with pytest.raises(
         ValueError,
         match="role must be|must be nonnegative|Unknown peer L1 options|"
-        "read_timeout_s must be|Unknown RDMA transport",
+        "read_timeout_s must be|Unknown RDMA transport|decode_eviction_order must be",
     ):
         adaptive_peer(100, 10, **options)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_decode_eviction_order_can_be_turned_off(adaptive_peer, enabled):
+    peer, pool, channel = adaptive_peer(
+        100, 10, role="decode", decode_eviction_order=enabled
+    )
+    assert (pool.eviction_order_policy is not None) is enabled
+    blocks, keys = _publish_blocks(peer, pool, 4)
+    pool.free_blocks(blocks)
+    peer.build()
+    assert channel.acquire_exact(keys) is not None
 
 
 def test_explicit_evict_first_rows_are_not_moved_after_prefill_retires():
