@@ -3,7 +3,7 @@
 #pragma once
 
 #include "directory.h"
-#include "socket.h"
+#include "subscription.h"
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -20,18 +20,8 @@ class Replica {
     FlatMap<uint64_t, uint64_t, ShortHash> bitmap;
     FlatMap<uint64_t, std::vector<size_t>, ShortHash> table;
   };
-  // Socket and frame progress belong exclusively to the subscription thread.
-  struct Peer {
-    std::string endpoint;
-    uint64_t epoch, peer_key_limit, sequence = 0;
-    int fd = -1;
-    Request request{};
-    Frame frame{};
-    size_t sent = 0, header = 0, body = 0;
-    bool has_snapshot = false;
+  struct Peer : Cursor {
     size_t entries = 0;
-    std::vector<Event> events;
-    Clock::time_point retry{}, progress = Clock::now();
   };
   static constexpr size_t kShards = 64;
   static constexpr size_t kMaxBitmapPeers = 64;
@@ -111,47 +101,31 @@ class Replica {
       for (auto peer_key_prefix : empty) shard.table.erase(peer_key_prefix);
     }
   }
-  bool apply(Peer& peer, size_t id) {
-    auto& frame = peer.frame;
-    if (frame.epoch != peer.epoch) {
-      std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
-      status_[id].ready.store(false, std::memory_order_release);
-      peer.has_snapshot = false;
-      peer.sequence = 0;
-      if (peer.entries) clear(id);
-      peer.entries = 0;
-      status_[id].generation.store(0, std::memory_order_release);
-      status_[id].pin_window.store(0, std::memory_order_release);
-      status_[id].capacity.store(0, std::memory_order_release);
-      return false;
-    }
-    if (!frame.snapshot &&
-        (!peer.has_snapshot || frame.sequence < peer.sequence ||
-         frame.sequence - peer.sequence != peer.events.size()))
-      return false;
-    uint64_t sequence = peer.sequence;
-    for (const auto& event : peer.events) {
-      if (frame.snapshot
-              ? event.sequence != frame.sequence || event.present != 1
-              : event.sequence != ++sequence || event.present > 1)
-        return false;
-    }
+  void invalidate(size_t id) {
+    peers_[id].sequence.reset();
+    status_[id].ready.store(false, std::memory_order_release);
+    status_[id].generation.store(0, std::memory_order_release);
+    status_[id].pin_window.store(0, std::memory_order_release);
+    status_[id].capacity.store(0, std::memory_order_release);
+  }
+  bool apply(size_t id, const Frame& frame, const std::vector<Event>& events) {
+    auto& peer = peers_[id];
     // Initial insertion only locks shards. Queries mask this peer until its
     // first frame is complete; replacing a published base needs exclusion.
     std::unique_lock<std::shared_mutex> replace(snapshot_mutex_,
                                                 std::defer_lock);
     std::shared_lock<std::shared_mutex> update(snapshot_mutex_,
                                                std::defer_lock);
-    if (frame.snapshot && (peer.has_snapshot || peer.entries)) {
+    if (frame.snapshot && (peer.sequence || peer.entries)) {
       replace.lock();
+      peer.sequence.reset();
       status_[id].ready.store(false, std::memory_order_release);
-      peer.has_snapshot = false;
       if (peer.entries) clear(id);
       peer.entries = 0;
     } else {
       update.lock();
     }
-    for (const auto& event : peer.events) {
+    for (const auto& event : events) {
       if (set(event.peer_key_prefix, id, event.present)) {
         if (event.present)
           ++peer.entries;
@@ -159,119 +133,92 @@ class Replica {
           --peer.entries;
       }
     }
-    peer.sequence = frame.sequence;
-    peer.has_snapshot = true;
     status_[id].capacity.store(frame.capacity, std::memory_order_release);
     status_[id].pin_window.store(frame.pin_window, std::memory_order_release);
     status_[id].generation.store(frame.generation, std::memory_order_release);
     status_[id].ready.store(true, std::memory_order_release);
     return true;
   }
-  void disconnect(Peer& peer) {
-    if (peer.fd >= 0) close(peer.fd);
-    peer.fd = -1;
-    peer.retry = Clock::now() + std::chrono::milliseconds(50);
-    peer.sent = peer.header = peer.body = 0;
-    peer.request.reader = peer.has_snapshot;
-    peer.request.sequence = peer.has_snapshot ? peer.sequence : 0;
-    peer.events.clear();
+  void direct(std::vector<OwnerSubscription>& owners) {
+    while (!stop_.load()) {
+      std::vector<pollfd> ready;
+      for (auto& owner : owners) ready.push_back(owner.socket.descriptor());
+      poll(ready.data(), ready.size(), kPollIntervalMs);
+      for (size_t i = 0; i < peers_.size(); ++i)
+        owners[i].service(
+            ready[i].revents, peers_[i], true,
+            [&](const Frame& frame, const auto& events) {
+              return apply(i, frame, events);
+            },
+            [&] {
+              std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
+              invalidate(i);
+              if (peers_[i].entries) clear(i);
+              peers_[i].entries = 0;
+            });
+    }
   }
-  bool receive(Peer& peer, size_t id) {
-    size_t budget = kIoBudgetBytes;
-    while (budget) {
-      void* target;
-      size_t remaining;
-      if (peer.header < sizeof(Frame)) {
-        target = reinterpret_cast<char*>(&peer.frame) + peer.header;
-        remaining = sizeof(Frame) - peer.header;
-      } else {
-        target = reinterpret_cast<char*>(peer.events.data()) + peer.body;
-        remaining = peer.events.size() * sizeof(Event) - peer.body;
-      }
-      if (remaining) {
-        auto n = recv_some(peer.fd, target, std::min(remaining, budget));
-        if (n == 0) return true;
-        if (n < 0) return false;
-        budget -= n;
-        peer.progress = Clock::now();
-        if (peer.header < sizeof(Frame)) {
-          peer.header += n;
-          if (peer.header == sizeof(Frame)) {
-            if (peer.frame.magic != Frame{}.magic) return false;
-            if (peer.frame.epoch != peer.epoch) return apply(peer, id);
-            if (peer.frame.snapshot > 1 ||
-                peer.frame.n > (peer.frame.snapshot ? peer.peer_key_limit
-                                                    : kMaxDeltaEvents))
-              return false;
-            peer.events.resize(peer.frame.n);
-          }
-        } else {
-          peer.body += n;
-        }
-      }
-      if (peer.header == sizeof(Frame) &&
-          peer.body == peer.events.size() * sizeof(Event)) {
-        if (!apply(peer, id)) return false;
-        peer.header = peer.body = 0;
-        peer.events.clear();
+  void feed(Subscription& socket) {
+    Envelope envelope{};
+    size_t header = 0;
+    FrameDecoder decoder;
+    while (!stop_.load()) {
+      auto ready = socket.descriptor();
+      poll(&ready, 1, kPollIntervalMs);
+      bool keep = socket.service(
+          ready.revents, [&](int fd, size_t& budget, bool& partial) {
+            while (budget) {
+              if (!transfer_part(fd, &envelope, sizeof(envelope), header,
+                                 budget, recv_some))
+                return false;
+              partial = header != 0;
+              if (header < sizeof(envelope)) break;
+              if (envelope.magic != Envelope{}.magic ||
+                  envelope.session != socket.request.epoch ||
+                  envelope.slot >= peers_.size())
+                return false;
+              auto id = envelope.slot;
+              if (envelope.kind == FeedRecord::Invalidate) {
+                std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
+                invalidate(id);
+              } else if (envelope.kind == FeedRecord::Frame) {
+                auto result = decoder.read(fd, budget, peers_[id]);
+                if (result == FrameResult::Partial) break;
+                if (result != FrameResult::Complete) return false;
+                apply(id, decoder.frame, decoder.events);
+                peers_[id].sequence = decoder.frame.sequence;
+              } else {
+                return false;
+              }
+              header = 0;
+              partial = false;
+            }
+            return true;
+          });
+      if (!keep) {
+        std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
+        for (size_t i = 0; i < peers_.size(); ++i) invalidate(i);
+        header = decoder.header = decoder.body = 0;
+        socket.disconnect();
       }
     }
-    return true;
   }
-  void run() noexcept {
-    try {
-      while (!stop_.load()) {
-        std::vector<pollfd> ready;
-        for (auto& peer : peers_) {
-          if (peer.fd < 0 && Clock::now() >= peer.retry) {
-            try {
-              auto addr = address(peer.endpoint.c_str());
-              peer.fd = socket(addr.storage.ss_family,
-                               SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-              if (peer.fd < 0 ||
-                  (connect(peer.fd, addr.data(), addr.length) &&
-                   errno != EINPROGRESS) ||
-                  !same_user(peer.fd, addr.storage.ss_family))
-                disconnect(peer);
-              peer.progress = Clock::now();
-            } catch (...) {
-              disconnect(peer);
-            }
-          }
-          ready.push_back({peer.fd,
-                           static_cast<short>(
-                               peer.sent < sizeof(Request) ? POLLOUT : POLLIN),
-                           0});
-        }
-        poll(ready.data(), ready.size(), kPollIntervalMs);
-        for (size_t i = 0; i < peers_.size(); ++i) {
-          auto& peer = peers_[i];
-          if (peer.fd < 0) continue;
-          bool keep = !(ready[i].revents & (POLLERR | POLLHUP | POLLNVAL));
-          try {
-            if (keep && ready[i].revents & POLLOUT) {
-              auto n = send_some(
-                  peer.fd, reinterpret_cast<char*>(&peer.request) + peer.sent,
-                  sizeof(Request) - peer.sent);
-              if (n > 0) {
-                peer.sent += n;
-                peer.progress = Clock::now();
-              } else if (n < 0) {
-                keep = false;
-              }
-            }
-            if (keep && ready[i].revents & POLLIN) keep = receive(peer, i);
-            if ((peer.sent < sizeof(Request) || peer.header || peer.body) &&
-                Clock::now() - peer.progress > kSubscriptionStall)
-              keep = false;
-          } catch (...) {
-            keep = false;
-          }
-          if (!keep) disconnect(peer);
-        }
+  template <class Run>
+  void start(Run run) {
+    thread_ = std::thread([this, run = std::move(run)]() mutable {
+      try {
+        run();
+      } catch (...) {
+        error_.capture();
       }
-    } catch (...) {
-      error_.capture();
+    });
+  }
+
+  Replica(const uint64_t* epochs, const uint64_t* limits, size_t n)
+      : peers_(n), status_(std::make_unique<PeerStatus[]>(n)) {
+    for (size_t i = 0; i < n; ++i) {
+      peers_[i].epoch = epochs[i];
+      peers_[i].limit = limits[i];
     }
   }
 
@@ -280,25 +227,27 @@ class Replica {
   Replica(const char* const* endpoints, const uint64_t* epochs,
           const uint64_t* peer_key_limits, size_t n,
           const Credential* credential)
-      : status_(std::make_unique<PeerStatus[]>(n)) {
+      : Replica(epochs, peer_key_limits, n) {
+    std::vector<OwnerSubscription> owners(n);
     for (size_t i = 0; i < n; ++i) {
-      Peer peer;
-      peer.endpoint = subscription_endpoint(endpoints[i]);
-      peer.epoch = epochs[i];
-      peer.peer_key_limit = peer_key_limits[i];
-      peer.request.op = Operation::Subscribe;
-      if (credential) peer.request.credential = *credential;
-      peer.request.epoch = epochs[i];
-      peer.request.reader = peer.request.sequence = peer.request.n = 0;
-      peers_.push_back(std::move(peer));
+      owners[i].socket.configure(subscription_endpoint(endpoints[i]), epochs[i],
+                                 credential);
     }
-    thread_ = std::thread([this] { run(); });
+    start([this, owners = std::move(owners)]() mutable { direct(owners); });
+  }
+  Replica(const char* endpoint, uint64_t session, const uint64_t* epochs,
+          const uint64_t* limits, size_t n, const Credential* credential)
+      : Replica(epochs, limits, n) {
+    start(
+        [this, endpoint = std::string(endpoint), session, auth = *credential] {
+          Subscription socket;
+          socket.configure(endpoint, session, &auth);
+          feed(socket);
+        });
   }
   ~Replica() {
     stop_.store(true);
     thread_.join();
-    for (auto& peer : peers_)
-      if (peer.fd >= 0) close(peer.fd);
   }
   uint64_t generation(size_t peer) const {
     if (peer >= peers_.size())

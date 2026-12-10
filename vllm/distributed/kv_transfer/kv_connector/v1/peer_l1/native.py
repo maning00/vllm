@@ -160,6 +160,9 @@ def library():
         "owner_thaw": [ptr, integer],
         "owner_rpc": [string, u64, u64, u64, u64, ptr, ptr, size, integer, ptr],
         "replica_start": [ptr, ptr, ptr, size, ptr],
+        "feed_replica_start": [string, u64, ptr, ptr, size, ptr],
+        "relay_start": [string, ptr, ptr, ptr, size, ptr, size, ptr],
+        "relay_stop": [ptr],
         "replica_stop": [ptr],
         "replica_generation": [ptr, size],
         "replica_pin_window": [ptr, size],
@@ -450,6 +453,50 @@ class ReplicaPeer(NamedTuple):
     peer_key_limit: int
 
 
+def _owner_arrays(peers: Sequence[tuple[str, int, int]]):
+    endpoints = (ctypes.c_char_p * len(peers))(
+        *(endpoint.encode() for endpoint, _, _ in peers)
+    )
+    epochs = np.asarray([epoch for _, epoch, _ in peers], dtype=np.uint64)
+    peer_key_limits = np.asarray([limit for _, _, limit in peers], dtype=np.uint64)
+    return endpoints, epochs, peer_key_limits
+
+
+class PlacementRelay:
+    """Serve placement for an ordered list of owners on one feed endpoint."""
+
+    def __init__(
+        self,
+        endpoint: str,
+        owners: Sequence[tuple[str, int, int]],
+        *,
+        credential: bytes,
+        backlog_bytes: int = 64 << 20,
+    ):
+        if not 0 < backlog_bytes <= _NO_LIMIT:
+            raise ValueError("Peer L1 reader backlog must be a positive byte count.")
+        self._lib = library()
+        endpoints, epochs, limits = _owner_arrays(owners)
+        auth = credential_array(credential)
+        session = ctypes.c_uint64()
+        self._handle = self._lib.l1_relay_start(
+            endpoint.encode(),
+            endpoints,
+            epochs.ctypes.data,
+            limits.ctypes.data,
+            len(owners),
+            auth.ctypes.data,
+            backlog_bytes,
+            ctypes.byref(session),
+        )
+        self.session = session.value
+
+    def close(self) -> None:
+        if self._handle:
+            handle, self._handle = self._handle, 0
+            self._lib.l1_relay_stop(handle)
+
+
 class PlacementReplica:
     """A subscription thread updates the placement hints used by the scheduler.
 
@@ -468,22 +515,30 @@ class PlacementReplica:
             credential=credential,
         )
 
-    def __init__(self, peers: Sequence[tuple[str, int, int]], *, credential: bytes):
+    def __init__(
+        self,
+        peers: Sequence[tuple[str, int, int]],
+        *,
+        credential: bytes,
+        feed: tuple[str, int] | None = None,
+    ):
         self._lib = library()
         self._num_peers = len(peers)
-        endpoints = (ctypes.c_char_p * len(peers))(
-            *(endpoint.encode() for endpoint, _, _ in peers)
-        )
-        epochs = np.asarray([epoch for _, epoch, _ in peers], dtype=np.uint64)
-        peer_key_limits = np.asarray([limit for _, _, limit in peers], dtype=np.uint64)
+        endpoints, epochs, peer_key_limits = _owner_arrays(peers)
         auth = credential_array(credential)
-        self._handle = self._lib.l1_replica_start(
-            endpoints,
+        args = (
             epochs.ctypes.data,
             peer_key_limits.ctypes.data,
             len(peers),
             auth.ctypes.data,
         )
+        if feed is None:
+            self._handle = self._lib.l1_replica_start(endpoints, *args)
+        else:
+            endpoint, session = feed
+            self._handle = self._lib.l1_feed_replica_start(
+                endpoint.encode(), session, *args
+            )
 
     def generation(self, peer: int) -> int:
         return self._lib.l1_replica_generation(self._handle, peer)
