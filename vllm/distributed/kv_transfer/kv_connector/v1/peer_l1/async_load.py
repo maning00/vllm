@@ -151,7 +151,7 @@ class AsyncReceives:
 
     def __init__(
         self,
-        release: Callable[[Grant, bool], None],
+        release: Callable[[Grant, bool, bool], None],
         stats: PeerL1Stats | None = None,
         retire: Callable[[str], None] | None = None,
     ):
@@ -247,6 +247,8 @@ class AsyncReceives:
                 transport="rdma",
                 owner_role=role,
             )
+            if not failed:
+                self.stats.inc("hit_tokens", read.job.tokens, source="rdma")
             if failed:
                 self.stats.inc("worker_rdma_failures", reason=reason, owner_role=role)
         if not drained:
@@ -257,8 +259,12 @@ class AsyncReceives:
         read.reported = True
 
     def _retire(self, read_id: str, read: AsyncRead, failed: bool) -> None:
+        if self.stats is not None and read.submitted and not read.drained:
+            self.stats.inc("reader_cleanup_before_drain_violations")
         if not read.released:
-            self.release(read.job.grant, not (failed or read.request_finished))
+            self.release(
+                read.job.grant, not (failed or read.request_finished), read.submitted
+            )
             read.released = True
         if read.quarantined:
             self.drained.add(read_id)

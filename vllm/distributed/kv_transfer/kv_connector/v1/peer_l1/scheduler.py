@@ -13,8 +13,9 @@ Quarantine holds destination blocks until a failed read has drained.
 import heapq
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import wraps
 from itertools import accumulate, islice, repeat
-from time import monotonic
+from time import monotonic, perf_counter_ns
 from typing import NamedTuple
 
 import msgspec
@@ -67,7 +68,7 @@ from .session import (
     OwnerTransportError,
     make_peer_key,
 )
-from .stats import PeerL1Stats
+from .stats import EngineCounterLog, GrantAccounting, PeerL1Stats
 
 logger = init_logger(__name__)
 
@@ -449,6 +450,8 @@ class _PeerMatch:
             self.rpc_deadline = monotonic() + RPC_TIMEOUT_MS / 1000
         try:
             grant = self.scheduler._acquire(
+                self.request.request_id,
+                plan.length,
                 peer,
                 plan.peer_keys,
                 self.rpc_deadline,
@@ -490,7 +493,7 @@ class _PeerMatch:
             else:
                 if self.selected is not None:
                     self.scheduler._channels[self.selected.peer].cancel_unsubmitted(
-                        self.selected.grant.sequence
+                        self.selected.grant.sequence, reason="superseded"
                     )
                 self.selected = _Selected(plan.length, peer, plan.positions, grant)
         return False
@@ -516,6 +519,21 @@ class _PeerMatch:
         )
         scheduler._waiting.pop(request.request_id, None)
         return 0, False
+
+
+def _timed_hook(method):
+    @wraps(method)
+    def timed(self, *args, **kwargs):
+        started = perf_counter_ns()
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self._step_ns += perf_counter_ns() - started
+            if method.__name__ == "build":
+                self._stats.observe_ns("scheduler_step", self._step_ns)
+                self._step_ns = 0
+
+    return timed
 
 
 class PeerScheduler:
@@ -551,6 +569,12 @@ class PeerScheduler:
         if min(pin_window, pin_cap) <= 0:
             raise ValueError("pin_window and pin_cap must be positive.")
         self._stats = PeerL1Stats()
+        self._step_ns = 0
+        self._grants = GrantAccounting(self._stats)
+        self._local_hits: dict[str, int] = {}
+        self._counter_log: EngineCounterLog | None = None
+        self._previous_feed: dict[str, int] = {}
+        self._next_feed_stats = 0.0
         self._sliding_window_groups = self._sliding_windows()
         self.decode = DecodeRole(
             self.peer_config,
@@ -642,6 +666,7 @@ class PeerScheduler:
         pool = manager.block_pool
         self.owner.bind(pool, self._prefill_copies)
 
+    @_timed_hook
     def new_request(self, request: Request) -> None:
         self.decode.new_request(request, self.owner.native)
 
@@ -682,6 +707,7 @@ class PeerScheduler:
                 self._cleanup,
                 RPC_TIMEOUT_MS,
                 lease_s=m.lease_s if m.host != local.host else None,
+                stats=self._stats,
             )
             for m in peers
         ]
@@ -707,6 +733,12 @@ class PeerScheduler:
                 self._resolver = Resolver(self.peer_config, local, RPC_TIMEOUT_MS)
         if self._resolver is not None:
             self._resolver.start()
+        self._counter_log = EngineCounterLog(
+            self.rank,
+            local.instance_id,
+            local.role,
+            bool(self.peer_config.index_endpoint),
+        )
 
     def _adopt_remotes(self) -> None:
         if self._resolver is None or self._reads:
@@ -735,6 +767,7 @@ class PeerScheduler:
                     self._cleanup,
                     RPC_TIMEOUT_MS,
                     lease_s=member.lease_s,
+                    stats=self._stats,
                 )
                 self._remote_channels[key] = channel
             self._channels.append(channel)
@@ -743,6 +776,9 @@ class PeerScheduler:
             key: until for key, until in self._control_backoffs.items() if key in active
         }
         if snapshot.feed is not None:
+            assert self._counter_log is not None
+            self._counter_log.set_feed(snapshot.feed)
+            self._stats.inc("feed_sessions_adopted")
             self._replica = snapshot.feed
         else:
             assert self._local_replica is not None
@@ -761,10 +797,12 @@ class PeerScheduler:
                 self._invalidate_waits(set(invalid))
 
     def _invalidate_waits(self, peers: set[int]) -> None:
-        for waiting in self._waiting.values():
+        for request_id, waiting in self._waiting.items():
             if waiting.queued is not None and waiting.queued.peer in peers:
                 self._cancel_queued(waiting)
             for peer in waiting.generations.keys() & peers:
+                if peer in self._grants.pending.get(request_id, {}):
+                    self._grants.finish(request_id, peer, "withdrawn")
                 del waiting.generations[peer]
 
     def _local(self, block_hash: BlockHash, group: int, local_tokens: int) -> bool:
@@ -777,8 +815,25 @@ class PeerScheduler:
             and blocks[0].block_hash_num_tokens <= local_tokens
         )
 
+    def _collect_feed(self) -> None:
+        if self._counter_log is not None:
+            current = self._counter_log.feed_totals()
+            for name, value in current.items():
+                delta = value - self._previous_feed.get(name, 0)
+                if delta:
+                    self._stats.inc(name, delta)
+            self._previous_feed = current
+
     def get_stats(self) -> PeerL1Stats:
-        return self._stats.clone_and_reset()
+        if self.peer_config.index_endpoint and monotonic() >= self._next_feed_stats:
+            self._collect_feed()
+            self._next_feed_stats = monotonic() + 0.25
+        if self._cleanup is not None:
+            self._cleanup.collect(self._stats)
+        stats = self._stats.clone_and_reset()
+        if self._counter_log is not None:
+            self._counter_log.add(stats)
+        return stats
 
     def _cancel_queued(self, waiting: _Waiting | None) -> None:
         if waiting is not None and waiting.queued is not None:
@@ -803,6 +858,7 @@ class PeerScheduler:
             owner_role=source.role,
         )
         self._stats.inc("reader_granted_blocks", len(grant.block_ids))
+        self._grants.settle(request.request_id)
         self._waiting.pop(request.request_id, None)
         self._round_robin = peer + 1
         self._reads[request.request_id] = _Read(
@@ -825,6 +881,7 @@ class PeerScheduler:
         self, request: Request, waiting: _Waiting
     ) -> tuple[int, bool]:
         if not waiting.deadline_reported:
+            self._grants.settle(request.request_id, "busy_deadline")
             self._stats.inc("reader_deadline_fallbacks")
             self._log_fallback(
                 request, reason="deadline", num_blocks=waiting.max_num_blocks
@@ -861,6 +918,8 @@ class PeerScheduler:
 
     def _acquire(
         self,
+        request_id: str,
+        length: int,
         peer: int,
         peer_keys: list[bytes],
         deadline: float,
@@ -873,6 +932,8 @@ class PeerScheduler:
         if remaining_ms <= 0:
             raise _LookupExpired()
         channel = self._channels[peer]
+        self._grants.attempt(request_id, peer, len(peer_keys), length)
+        outcome = "refused"
         try:
             grant = channel.acquire_exact(
                 peer_keys,
@@ -881,7 +942,9 @@ class PeerScheduler:
                 acquired_before=acquired_before,
                 timeout_ms=min(RPC_TIMEOUT_MS, remaining_ms),
             )
+            outcome = channel.refusal
         except OwnerTransportError as error:
+            outcome = "transport_failure"
             if error.epoch_changed:
                 if isinstance(self._resolver, Resolver):
                     self._resolver.invalidate(channel.endpoint)
@@ -892,20 +955,28 @@ class PeerScheduler:
             grant = None
         except OwnerDeferred as deferred:
             if monotonic() >= deadline:
+                self._grants.finish(request_id, peer, "busy_deadline")
                 if sequence is None:
                     channel.cancel_unsubmitted(deferred.sequence)
                 raise _LookupExpired() from None
             raise
-        except (OwnerBusy, OwnerGated):
-            if monotonic() >= deadline:
+        except (OwnerBusy, OwnerGated) as error:
+            expired = monotonic() >= deadline
+            if isinstance(error, OwnerGated):
+                self._grants.finish(request_id, peer, "gate_refusal")
+            elif expired:
+                self._grants.finish(request_id, peer, "busy_deadline")
+            if expired:
                 raise _LookupExpired() from None
             raise
         if grant is not None and any(
             not 0 < block_id < self._members[peer].num_blocks
             for block_id in grant.block_ids
         ):
-            channel.cancel_unsubmitted(grant.sequence)
+            channel.cancel_unsubmitted(grant.sequence, reason="invalid_block")
             grant = None
+            outcome = "refused"
+        self._grants.finish(request_id, peer, "granted" if grant else outcome)
         if grant is None and monotonic() >= deadline:
             raise _LookupExpired()
         return grant
@@ -998,6 +1069,8 @@ class PeerScheduler:
         rpc_deadline = monotonic() + RPC_TIMEOUT_MS / 1000
         try:
             grant = self._acquire(
+                request.request_id,
+                queued.tokens,
                 queued.peer,
                 queued.peer_keys,
                 rpc_deadline,
@@ -1015,7 +1088,14 @@ class PeerScheduler:
             self._waiting.pop(request.request_id, None)
             self._log_fallback(request, reason="rpc_deadline")
             return 0, False
-        except (OwnerBusy, OwnerGated):
+        except OwnerBusy:
+            self._grants.finish(
+                request.request_id,
+                queued.peer,
+                "busy_deadline" if monotonic() >= waiting.deadline else "refused",
+            )
+            grant = None
+        except OwnerGated:
             grant = None
         if grant is not None:
             return self._accept(
@@ -1078,12 +1158,14 @@ class PeerScheduler:
             return self._deadline_fallback(request, waiting)
         return _PeerMatch(self, request, local_tokens, replica, waiting, limit)
 
+    @_timed_hook
     def match(self, request: Request, local_tokens: int) -> tuple[int | None, bool]:
         """Return the additional prefix tokens and whether the worker must load them
         asynchronously.
 
         A token count of None asks the scheduler to retry.
         """
+        self._local_hits[request.request_id] = local_tokens
         match = self._prepare_match(request, local_tokens)
         if not isinstance(match, _PeerMatch):
             return match
@@ -1106,13 +1188,38 @@ class PeerScheduler:
                 break
         return match.finish()
 
+    @_timed_hook
     def allocated(self, request: Request, blocks: KVCacheBlocks, tokens: int) -> None:
+        matched = self._local_hits.pop(request.request_id, None)
+        local = matched or 0
+        external = tokens
+        if (
+            matched is not None
+            and request.prefill_stats
+            and request.prefill_stats.num_prompt_tokens
+            and not request.num_preemptions
+        ):
+            local = request.prefill_stats.num_local_cached_tokens
+            external = request.prefill_stats.num_external_cached_tokens
+        if local:
+            self._stats.inc(
+                "hit_tokens", min(local, request.num_prompt_tokens), source="own_rank"
+            )
         read = self._reads.get(request.request_id)
+        # A leased load can fail after allocation and restart below the grant.
+        covered = (
+            local
+            if tokens and read and read.grant.lease_s is not None
+            else local + external
+        )
+        self._grants.allocated(request, covered)
         if read is None:
             return
         if tokens == 0 and read.job is None:
             self._reads.pop(request.request_id)
-            self._channels[read.peer].cancel_unsubmitted(read.grant.sequence)
+            self._channels[read.peer].cancel_unsubmitted(
+                read.grant.sequence, reason="zero_tokens"
+            )
             return
         if tokens != read.tokens:
             raise RuntimeError("Peer L1 allocation differs from the acquired prefix.")
@@ -1134,20 +1241,26 @@ class PeerScheduler:
             grant=read.grant,
             blocks=plan,
             request_id=request.request_id,
+            tokens=min(read.tokens, max(0, request.num_prompt_tokens - local)),
             memory=self._members[read.peer] if read.grant.lease_s is not None else None,
         )
         if read.grant.lease_s is not None:
             self._rdma_failed.setdefault(request.request_id, False)
 
-    def build(self) -> PeerMetadata:
+    @_timed_hook
+    def build(self, scheduled_tokens: dict[str, int] | None = None) -> PeerMetadata:
         """Collect copy jobs and reconcile peer pins with pool references before the
         next allocation.
         """
         self._stats.gauge("reader_rdma_quarantine_disabled", int(self._rdma_disabled))
+        if self._grants.recompute and scheduled_tokens:
+            self._grants.scheduled(scheduled_tokens)
         jobs = []
         for read in self._reads.values():
             if read.job is None:
-                self._channels[read.peer].cancel_unsubmitted(read.grant.sequence)
+                self._channels[read.peer].cancel_unsubmitted(
+                    read.grant.sequence, reason="not_allocated"
+                )
             else:
                 jobs.append(read.job)
         self._reads.clear()
@@ -1158,10 +1271,16 @@ class PeerScheduler:
         self.owner.step += 1
         return PeerMetadata(self.owner.step, tuple(jobs))
 
+    @_timed_hook
     def update(self, output: KVConnectorOutput) -> None:
         """Publish completed writes and protect failed receive targets before the
         scheduler frees their blocks.
         """
+        worker_stats = output.kv_connector_stats
+        if worker_stats is not None and not isinstance(worker_stats, PeerL1Stats):
+            worker_stats = worker_stats.data.get("PeerL1Connector")
+        if isinstance(worker_stats, PeerL1Stats) and self._counter_log is not None:
+            self._counter_log.add(worker_stats)
         for request_id in output.failed_recving or ():
             if request_id in self._rdma_failed:
                 self._rdma_failed[request_id] = True
@@ -1227,25 +1346,38 @@ class PeerScheduler:
         self._rdma_disabled = disabled
         self._stats.gauge("reader_rdma_quarantine_disabled", int(self._rdma_disabled))
 
+    @_timed_hook
     def finished(self, request_id: str) -> None:
+        self._grants.finished(request_id)
+        self._local_hits.pop(request_id, None)
         self.decode.finished(request_id, self.owner.engine_wakeup)
         self._rdma_failed.pop(request_id, None)
         waiting = self._waiting.pop(request_id, None)
         self._cancel_queued(waiting)
         read = self._reads.pop(request_id, None)
         if read is not None:
-            self._channels[read.peer].cancel_unsubmitted(read.grant.sequence)
+            self._channels[read.peer].cancel_unsubmitted(
+                read.grant.sequence, reason="request_finished"
+            )
 
     def close(self) -> None:
         self.owner.stop_wakeup()
         for request_id in self._reads.keys() | self._waiting.keys():
             self.finished(request_id)
+        if self._counter_log is not None:
+            self._counter_log.set_feed(None)
+        self._replica = None
         if self._resolver is not None:
             self._resolver.close()
         if self._local_replica is not None:
             self._local_replica.close()
         try:
             if self._cleanup is not None:
-                self._cleanup.close(drain=True)
+                self._cleanup.close(drain=True, stats=self._stats)
+                self._cleanup = None
         finally:
             self.owner.close()
+            if self._counter_log is not None:
+                self._counter_log.add(self._stats.clone_and_reset())
+                self._counter_log.close()
+                self._counter_log = None

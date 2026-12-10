@@ -20,6 +20,7 @@ from vllm.logger import init_logger
 
 if TYPE_CHECKING:
     from .data import PeerMemory
+    from .stats import PeerL1Stats
 
 logger = init_logger(__name__)
 
@@ -36,6 +37,7 @@ class Operation(IntEnum):
     ACQUIRE_DEFERRED = 11
     ACQUIRE_DEFERRED_LEASED = 12
     MEMBERS = 13
+    WORKER_STATS = 14
 
 
 # Must match RetireMode in native/wire.h.
@@ -58,6 +60,8 @@ CONTROL_REPLY_WORDS = 2
 CONTROL_REPLY_BASE = -3
 GRANT_QUEUED = -1
 GRANT_GATED = -2
+GRANT_MISSING = -3
+DEFERRED_GATE_REFUSAL = -4
 
 
 # Must match kRpcFailed and kRpcEpochChanged in native/wire.h.
@@ -154,6 +158,8 @@ def library():
         "owner_trim_reserve": [ptr, u64],
         "owner_reserve": [ptr],
         "owner_pending": [ptr],
+        "owner_take_stats": [ptr, ptr],
+        "owner_worker_stats": [ptr, ptr, size],
         "owner_refs": [ptr],
         "owner_wake_fd": [ptr],
         "owner_freeze": [ptr],
@@ -163,7 +169,9 @@ def library():
         "feed_replica_start": [string, u64, ptr, ptr, size, ptr, ptr, size],
         "relay_start": [string, ptr, ptr, ptr, size, ptr, size, ptr],
         "relay_check": [ptr],
-        "relay_stop": [ptr],
+        "relay_stop": [ptr, ptr],
+        "relay_stats": [ptr, ptr],
+        "feed_stats": [ptr, ptr],
         "replica_stop": [ptr],
         "replica_take_invalidations": [ptr, ptr],
         "replica_generation": [ptr, size],
@@ -176,7 +184,8 @@ def library():
         "cleanup_stop": [ptr],
         "cleanup_drain": [ptr],
         "cleanup_pending": [ptr],
-        "cleanup_create": [ptr, string, u64, u64, u64, u64, u64, ptr, ptr],
+        "cleanup_counts": [ptr, ptr],
+        "cleanup_create": [ptr, string, u64, u64, u64, u64, u64, u64, u64, ptr, ptr],
     }
     lib.l1_owner_stat_schema.argtypes = []
     lib.l1_owner_stat_schema.restype = ctypes.c_char_p
@@ -242,6 +251,29 @@ def fetch_descriptor(
             "Peer L1 descriptor is unavailable or the request is unauthorized."
         )
     return out[1:n].tobytes()[: int(out[0])]
+
+
+def send_worker_tail(
+    endpoint: str, epoch: int, credential: bytes, counts: list[int]
+) -> None:
+    words = np.asarray(counts + [0] * (-len(counts) % 4), dtype=np.uint64)
+    auth = credential_array(credential)
+    args = (
+        endpoint.encode(),
+        Operation.WORKER_STATS,
+        epoch,
+        0,
+        0,
+        words.ctypes.data,
+        0,
+        words.size // 4,
+        RPC_TIMEOUT_MS,
+        auth.ctypes.data,
+    )
+    for _ in range(3):
+        if library().l1_owner_rpc(*args) == 0:
+            return
+    logger.warning("Peer L1 could not deliver final worker counters to its scheduler.")
 
 
 def _blob_words(data: bytes) -> np.ndarray:
@@ -416,6 +448,15 @@ class NativeOwner:
         self._deferred_snapshot = int(self._absorbed[0])
         return self._absorbed[1:n].tolist()
 
+    def take_worker_tail(self, count: int) -> list[int]:
+        words = np.empty(count + (-count % 4), dtype=np.uint64)
+        n = self._lib.l1_owner_worker_stats(self._handle, words.ctypes.data, words.size)
+        return words[:count].tolist() if n == words.size else []
+
+    def take_stats(self) -> dict[str, int]:
+        self._lib.l1_owner_take_stats(self._handle, self._stats.ctypes.data)
+        return self.absorb_stats()
+
     def absorb_stats(self) -> dict[str, int]:
         return dict(
             zip(
@@ -474,6 +515,25 @@ def _owner_arrays(peers: Sequence[tuple[str, int, int]]):
     return endpoints, epochs, peer_key_limits
 
 
+FEED_COUNTERS = (
+    "feed_frames_applied",
+    "feed_invalidations",
+    "feed_losses",
+    "feed_lag_samples",
+    "feed_lag_us",
+    "feed_negative_lag_samples",
+)
+RELAY_STATS = (
+    "frames_forwarded",
+    "bytes_forwarded",
+    "readers_attached",
+    "attaches",
+    "overflows",
+    "invalidations_sent",
+    "heartbeats",
+)
+
+
 class PlacementRelay:
     """Serve placement for an ordered list of owners on one feed endpoint."""
 
@@ -487,8 +547,8 @@ class PlacementRelay:
     ):
         if backlog_bytes is None:
             # Envelope, frame, and 24-byte events; allow at least one maximum delta.
-            snapshots = sum(88 + 24 * limit for _, _, limit in owners)
-            backlog_bytes = snapshots + max(snapshots // 4, 88 + 24 * (1 << 20))
+            snapshots = sum(96 + 24 * limit for _, _, limit in owners)
+            backlog_bytes = snapshots + max(snapshots // 4, 96 + 24 * (1 << 20))
         if not 0 < backlog_bytes <= _NO_LIMIT:
             raise ValueError("Peer L1 reader backlog must be a positive byte count.")
         self._lib = library()
@@ -506,6 +566,12 @@ class PlacementRelay:
             ctypes.byref(session),
         )
         self.session = session.value
+        self._stats = (ctypes.c_uint64 * len(RELAY_STATS))()
+
+    def stats(self) -> dict[str, int]:
+        if self._handle:
+            self._lib.l1_relay_stats(self._handle, self._stats)
+        return dict(zip(RELAY_STATS, self._stats))
 
     def check(self) -> None:
         self._lib.l1_relay_check(self._handle)
@@ -513,7 +579,7 @@ class PlacementRelay:
     def close(self) -> None:
         if self._handle:
             handle, self._handle = self._handle, 0
-            self._lib.l1_relay_stop(handle)
+            self._lib.l1_relay_stop(handle, self._stats)
 
 
 class PlacementReplica:
@@ -549,6 +615,8 @@ class PlacementReplica:
             len(peers),
             auth.ctypes.data,
         )
+        self.feed_backed = feed is not None
+        self._feed_stats = (ctypes.c_uint64 * len(FEED_COUNTERS))()
         if feed is None:
             self._handle = self._lib.l1_replica_start(endpoints, *args)
         else:
@@ -566,6 +634,10 @@ class PlacementReplica:
             self._handle = self._lib.l1_feed_replica_start(
                 endpoint.encode(), session, *args, mapping.ctypes.data, self._num_peers
             )
+
+    def feed_stats(self) -> dict[str, int]:
+        self._lib.l1_feed_stats(self._handle, self._feed_stats)
+        return dict(zip(FEED_COUNTERS, self._feed_stats))
 
     def take_invalidations(self) -> list[int]:
         n = self._lib.l1_replica_take_invalidations(
@@ -649,11 +721,33 @@ class CleanupQueue:
     All callbacks must finish before the queue closes.
     """
 
-    def __init__(self, timeout_ms: int = RPC_TIMEOUT_MS, *, credential: bytes):
+    def __init__(
+        self,
+        timeout_ms: int = RPC_TIMEOUT_MS,
+        *,
+        credential: bytes,
+        pending_metric: str = "scheduler_pending_cleanups",
+    ):
         self.credential = credential
         self._credential = credential_array(credential)
         self._lib = library()
         self._handle = self._lib.l1_cleanup_start(timeout_ms)
+        self._counts = (ctypes.c_uint64 * 4)()
+        self._pending_metric = pending_metric
+        self._last_pending = 0
+
+    def collect(self, stats: "PeerL1Stats") -> None:
+        self._lib.l1_cleanup_counts(self._handle, self._counts)
+        drained, cancelled, tokens, pending = self._counts
+        if pending != self._last_pending:
+            stats.gauge(self._pending_metric, pending)
+            self._last_pending = pending
+        if drained:
+            stats.inc("reader_drained_cleanups", drained)
+        if cancelled:
+            stats.inc("reader_unsubmitted_cancellations", cancelled)
+        if tokens:
+            stats.inc("hit_tokens", tokens, source="ipc")
 
     @property
     def callback_address(self) -> int:
@@ -673,6 +767,8 @@ class CleanupQueue:
         sequence: int,
         *,
         consumed: bool = False,
+        submitted: bool | None = None,
+        hit_tokens: int = 0,
         next_node: int = 0,
         lease_ms: int = 0,
     ) -> int:
@@ -684,6 +780,8 @@ class CleanupQueue:
             reader,
             sequence,
             lease_ms,
+            0 if submitted is None else (2 if submitted else 4),
+            hit_tokens,
             next_node,
             self._credential.ctypes.data,
         )
@@ -693,7 +791,7 @@ class CleanupQueue:
             raise RuntimeError("Peer L1 handle is closed.")
         self._lib.l1_cleanup_enqueue(node)
 
-    def close(self, *, drain: bool = False) -> None:
+    def close(self, *, drain: bool = False, stats: "PeerL1Stats | None" = None) -> None:
         if self._handle:
             try:
                 if drain:
@@ -703,6 +801,10 @@ class CleanupQueue:
                             "Peer L1 cleanup drain timed out. outstanding_cleanups=%d",
                             remaining,
                         )
+                if stats is not None:
+                    self.collect(stats)
+                    if self._last_pending or not stats.is_empty():
+                        stats.gauge(self._pending_metric, self._last_pending)
             finally:
                 self._lib.l1_cleanup_stop(self._handle)
                 self._handle = 0

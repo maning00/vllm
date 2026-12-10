@@ -8,6 +8,7 @@ import hmac
 import os
 import signal
 import threading
+from collections import Counter
 from dataclasses import dataclass
 from time import monotonic
 
@@ -70,7 +71,23 @@ class PlacementIndex:
             self._socket.close(0)
             raise
         self.membership = Membership(0, self.relay.session, ())
+        self._retired_stats: Counter[str] = Counter()
+        self._published()
+
+    def _published(self) -> None:
+        logger.info(
+            "peer_l1_membership version=%d session=%d owners=%d",
+            self.membership.version,
+            self.membership.session,
+            len(self.membership.owners),
+        )
         self._reply = msgspec.json.encode(self.membership)
+
+    def _log_stats(self) -> None:
+        stats = self.relay.stats()
+        for key, value in self._retired_stats.items():
+            stats[key] += value
+        logger.info("peer_l1_index %s", msgspec.json.encode(stats).decode())
 
     def _register(self, seed: str) -> None:
         tcp_address(seed)
@@ -130,6 +147,7 @@ class PlacementIndex:
         if owners == self.membership.owners:
             return
         self.relay.close()
+        self._retired_stats.update(self.relay.stats())
         self.relay = PlacementRelay(
             self.feed,
             [ReplicaPeer.from_member(m) for m in owners],
@@ -138,7 +156,7 @@ class PlacementIndex:
         self.membership = Membership(
             self.membership.version + 1, self.relay.session, owners
         )
-        self._reply = msgspec.json.encode(self.membership)
+        self._published()
 
     def _request(self, raw: bytes) -> bytes:
         if not hmac.compare_digest(raw[:CREDENTIAL_BYTES], self.credential):
@@ -155,8 +173,12 @@ class PlacementIndex:
 
     def run(self) -> None:
         refresh_at = 0.0
+        log_at = monotonic() + 60
         while not self._stop.is_set():
             self.relay.check()
+            if monotonic() >= log_at:
+                self._log_stats()
+                log_at = monotonic() + 60
             if monotonic() >= refresh_at:
                 self._expire()
                 refresh_at = monotonic() + _REFRESH_S
@@ -178,6 +200,7 @@ class PlacementIndex:
     def close(self) -> None:
         self._socket.close(0)
         self.relay.close()
+        self._log_stats()
 
 
 class IndexResolver(ReplicaResolver):

@@ -36,6 +36,7 @@ class ThreadError {
   }
 };
 inline constexpr uint64_t kMaxAcquireKeys = 65536;  // Keys per acquire request.
+inline constexpr size_t kMaxWorkerStatRecords = 16;
 inline constexpr uint64_t kMaxCleanupRecords =
     64;  // Records per cleanup request.
 inline constexpr uint64_t kMaxDescriptorWords =
@@ -56,6 +57,7 @@ enum class Operation : uint64_t {
   AcquireDeferred = 11,        // Allow the owner to queue an acquire.
   AcquireDeferredLeased = 12,  // Queue a time-limited acquire.
   Members = 13,                // Read the instance membership.
+  WorkerStats = 14,            // Last worker deltas at engine shutdown.
 };
 
 enum class RetireMode : int {
@@ -80,6 +82,10 @@ inline constexpr size_t kControlReplyWords = 2;
 inline constexpr int64_t kControlReplyBase = -3;
 inline constexpr int64_t kGrantQueued = -1;
 inline constexpr int64_t kGrantGated = -2;
+inline constexpr int64_t kGrantMissing = -3;
+inline constexpr int64_t kDeferredGateRefusal = -4;
+inline constexpr uint64_t kCleanupDrained = 2;
+inline constexpr uint64_t kCleanupUnsubmitted = 4;
 inline int64_t control_reply_head(int64_t generation) {
   return kControlReplyBase - generation;
 }
@@ -109,11 +115,25 @@ struct Frame {
 
 enum class FeedRecord : uint32_t { Frame, Invalidate, Heartbeat };
 struct Envelope {
-  uint64_t magic = 0x4c31464545443031ULL;
+  uint64_t magic = 0x4c31464545443032ULL;
   uint64_t session;
   uint32_t slot;
   FeedRecord kind;
+  uint64_t received_us = 0;
 };
-static_assert(sizeof(Envelope) == 24);
+static_assert(sizeof(Envelope) == 32);
 
+inline uint64_t wall_time_us() {
+  return std::chrono::duration_cast<std::chrono::microseconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+template <size_t N>
+struct FeedStats {
+  std::array<std::atomic<uint64_t>, N> values{};
+  void snapshot(uint64_t* out) const {
+    for (size_t i = 0; i < N; ++i)
+      out[i] = values[i].load(std::memory_order_relaxed);
+  }
+};
 }  // namespace vllm::peer_l1

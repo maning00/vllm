@@ -20,6 +20,8 @@ class Replica {
     FlatMap<uint64_t, uint64_t, ShortHash> bitmap;
     FlatMap<uint64_t, std::vector<size_t>, ShortHash> table;
   };
+  enum { Frames, Invalidations, Losses, LagSamples, LagUs, NegativeLag, Count };
+  FeedStats<Count> stats_;
   struct Peer : Cursor {
     size_t entries = 0;
     bool invalidated = false;
@@ -169,6 +171,7 @@ class Replica {
   }
   void feed(Subscription& socket, std::vector<Cursor>& slots,
             const std::vector<int64_t>& mapping) {
+    bool connected = false;
     Envelope envelope{};
     size_t header = 0;
     FrameDecoder decoder;
@@ -187,6 +190,7 @@ class Replica {
               if (envelope.magic != Envelope{}.magic ||
                   envelope.session != socket.request.epoch)
                 return false;
+              connected = true;
               if (envelope.kind == FeedRecord::Heartbeat) {
                 header = 0;
                 partial = false;
@@ -197,6 +201,7 @@ class Replica {
               auto peer = mapping[id];
               if (envelope.kind == FeedRecord::Invalidate) {
                 std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
+                ++stats_.values[Invalidations];
                 slots[id].sequence.reset();
                 if (peer >= 0) mask_feed_peer(peer);
               } else if (envelope.kind == FeedRecord::Frame) {
@@ -207,6 +212,16 @@ class Replica {
                 if (peer >= 0) {
                   apply(peer, decoder.frame, decoder.events);
                   peers_[peer].sequence = decoder.frame.sequence;
+                  ++stats_.values[Frames];
+                  if (envelope.received_us) {
+                    auto now = wall_time_us();
+                    if (now >= envelope.received_us) {
+                      stats_.values[LagUs] += now - envelope.received_us;
+                      ++stats_.values[LagSamples];
+                    } else {
+                      ++stats_.values[NegativeLag];
+                    }
+                  }
                 }
               } else {
                 return false;
@@ -218,6 +233,8 @@ class Replica {
           },
           true);
       if (!keep) {
+        if (connected) ++stats_.values[Losses];
+        connected = false;
         std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
         for (auto& slot : slots) slot.sequence.reset();
         for (size_t i = 0; i < peers_.size(); ++i) mask_feed_peer(i);
@@ -241,6 +258,7 @@ class Replica {
       : peers_(n), status_(std::make_unique<PeerStatus[]>(n)) {}
 
  public:
+  void stats(uint64_t* out) const { stats_.snapshot(out); }
   void check_error() const { error_.check(); }
   Replica(const char* const* endpoints, const uint64_t* epochs,
           const uint64_t* peer_key_limits, size_t n,

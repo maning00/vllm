@@ -33,7 +33,7 @@ from vllm.v1.simple_kv_offload.cuda_mem_ops import _resolve_max_batch_descriptor
 from .async_load import AsyncReceives
 from .config import PeerL1Config
 from .data import CopyJob, PeerHandshake, PeerMemory, PeerMetadata, PeerWorkerMetadata
-from .native import CREDENTIAL_BYTES, CleanupQueue
+from .native import CREDENTIAL_BYTES, CleanupQueue, send_worker_tail
 from .ranges import (
     GEOMETRY_VERSION,
     ByteRanges,
@@ -42,7 +42,7 @@ from .ranges import (
     expand_geometry,
 )
 from .session import Grant, release_grant
-from .stats import PeerL1Stats
+from .stats import WORKER_COUNTERS, PeerL1Stats
 
 logger = init_logger(__name__)
 
@@ -234,11 +234,19 @@ class IpcCopier:
         self,
         grants: list[Grant],
         copies: ByteRanges,
+        hit_tokens: int = 0,
     ) -> torch.cuda.Event:
         node = 0
         for g in reversed(grants):
             node = self.cleanup.create(
-                g.endpoint, g.epoch, g.reader, g.sequence, consumed=True, next_node=node
+                g.endpoint,
+                g.epoch,
+                g.reader,
+                g.sequence,
+                consumed=True,
+                submitted=True,
+                hit_tokens=hit_tokens if not node else 0,
+                next_node=node,
             )
         # A recycled target can still have speculative writes queued on the
         # model stream. Finish them before the copy stream overwrites that memory.
@@ -374,7 +382,9 @@ class PeerWorker:
         )
         members = handshake.members
         self.peer_config = replace(self.peer_config, credential=handshake.credential)
-        self._cleanup = CleanupQueue(credential=handshake.credential)
+        self._cleanup = CleanupQueue(
+            credential=handshake.credential, pending_metric="worker_pending_cleanups"
+        )
         local = next(m for m in members if m.rank == self.rank)
         self._stream = torch.cuda.Stream(device=device, priority=-1)
         self._mover = IpcCopier(self._cleanup, self._stream)
@@ -439,8 +449,11 @@ class PeerWorker:
         if ipc_jobs:
             assert self._mover is not None
             self._mover.submit(
-                [job.grant for job in ipc_jobs], ByteRanges.join(copies).coalesce()
+                [job.grant for job in ipc_jobs],
+                ByteRanges.join(copies).coalesce(),
+                sum(job.tokens for job in ipc_jobs),
             )
+            self._stats.inc("worker_ipc_grants", len(ipc_jobs))
 
     def wait_for_save(self, meta: PeerMetadata) -> None:
         # Record after all step writers, including speculative draft writes.
@@ -474,15 +487,17 @@ class PeerWorker:
     ) -> KVConnectorTransferResults:
         return self._receives.poll(finished_req_ids)
 
-    def _release(self, grant: Grant, consumed: bool) -> None:
+    def _release(self, grant: Grant, consumed: bool, submitted: bool) -> None:
         assert self._cleanup is not None
-        release_grant(self._cleanup, grant, consumed)
+        release_grant(self._cleanup, grant, consumed, submitted)
 
     def _retire(self, read_id: str) -> None:
         if self._rdma is not None:
             self._rdma.retire(read_id)
 
     def get_stats(self) -> PeerL1Stats:
+        if self._cleanup is not None:
+            self._cleanup.collect(self._stats)
         return self._stats.clone_and_reset()
 
     def close(self) -> None:
@@ -491,5 +506,17 @@ class PeerWorker:
         if self._stream is not None:
             self._stream.synchronize()
         if self._cleanup is not None:
-            self._cleanup.close()
+            self._cleanup.close(stats=self._stats)
+            self._cleanup = None
+            tail = self._stats.clone_and_reset().data
+            if tail and self._handshake:
+                counters = tail.get("counters", {})
+                local = self._members[self.rank]
+                send_worker_tail(
+                    local.endpoint,
+                    local.epoch,
+                    self._handshake.credential,
+                    [counters.get(key, 0) for key in WORKER_COUNTERS]
+                    + [tail.get("gauges", {}).get("worker_pending_cleanups", 0)],
+                )
         self._imported_storages.clear()

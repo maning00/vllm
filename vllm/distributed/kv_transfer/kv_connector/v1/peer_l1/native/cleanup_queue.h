@@ -16,6 +16,7 @@ struct Cleanup {
   CleanupQueue* queue;
   std::string endpoint;
   Request request;
+  uint64_t audit = 0, receipt = 0, slot = 0, hit_tokens = 0;
   Cleanup* next = nullptr;
   Cleanup* batch_next = nullptr;
   Clock::time_point retry{};
@@ -35,6 +36,9 @@ class CleanupQueue {
       throw std::runtime_error(
           "Peer L1 cleanup queue could not create its eventfd.");
     try {
+      if (getentropy(&sender_, sizeof(sender_)))
+        throw std::runtime_error(
+            "Peer L1 cleanup receipt initialization failed.");
       thread_ = std::thread([this] { run(); });
     } catch (...) {
       close(wake_);
@@ -54,7 +58,16 @@ class CleanupQueue {
       node = next;
     }
   }
+  void take_counts(uint64_t* out) {
+    for (size_t i = 0; i < counts_.size(); ++i) out[i] = counts_[i].exchange(0);
+    out[3] = pending();
+  }
   void enqueue(Cleanup* node) noexcept {
+    if (node->audit) ++counts_[node->audit == kCleanupDrained ? 0 : 1];
+    if (node->hit_tokens) counts_[2] += node->hit_tokens;
+    push(node);
+  }
+  void push(Cleanup* node) noexcept {
     pending_.fetch_add(1);
     auto* head = head_.load(std::memory_order_relaxed);
     do {
@@ -77,6 +90,12 @@ class CleanupQueue {
   void check_error() const { error_.check(); }
 
  private:
+  void retire(size_t position) {
+    auto& item = pending_nodes_[position];
+    if (item->receipt) free_slots_.push_back(item->slot);
+    item.reset();
+    pending_.fetch_sub(1);
+  }
   int drain_timeout() const {
     auto deadline = drain_deadline_.load();
     if (deadline == kNoDeadline) return kWaitIndefinitely;
@@ -99,7 +118,7 @@ class CleanupQueue {
           } catch (...) {
             while (node) {
               auto* rest = node->next;
-              enqueue(node);
+              push(node);
               pending_.fetch_sub(1);
               node = rest;
             }
@@ -111,8 +130,7 @@ class CleanupQueue {
           auto* first = pending_nodes_[i].get();
           if (first && first->expires != kNoDeadline &&
               Clock::now() >= first->expires) {
-            pending_nodes_[i].reset();
-            pending_.fetch_sub(1);
+            retire(i);
             continue;
           }
           if (!first || Clock::now() < first->retry) continue;
@@ -125,16 +143,27 @@ class CleanupQueue {
             if (item && item->endpoint == first->endpoint &&
                 item->request.epoch == first->request.epoch &&
                 Clock::now() >= item->retry) {
+              if (item->audit && !item->receipt) {
+                item->receipt = ++receipt_;
+                if (free_slots_.empty()) {
+                  item->slot = slots_++;
+                } else {
+                  item->slot = free_slots_.back();
+                  free_slots_.pop_back();
+                }
+              }
               positions.push_back(j);
               requests.push_back({item->request.reader, item->request.sequence,
-                                  item->request.op == Operation::Release
-                                      ? kCleanupConsumed
-                                      : 0,
-                                  0});
+                                  (item->slot << 3) | item->audit |
+                                      (item->request.op == Operation::Release
+                                           ? kCleanupConsumed
+                                           : 0),
+                                  item->receipt});
             }
           }
           Request request = first->request;
           request.op = Operation::Cleanups;
+          request.reader = sender_;
           request.n = requests.size();
           bool owner_absent = false;
           time_left = drain_timeout();
@@ -149,8 +178,7 @@ class CleanupQueue {
             // A TCP connection failure can be temporary.
             if (result == 0 || result == kRpcEpochChanged ||
                 (owner_absent && drain_timeout() >= 0)) {
-              pending_nodes_[position].reset();
-              pending_.fetch_sub(1);
+              retire(position);
             } else {
               item->retry =
                   Clock::now() + std::chrono::milliseconds(item->delay_ms);
@@ -181,6 +209,11 @@ class CleanupQueue {
       error_.capture();
     }
   }
+  std::array<std::atomic<uint64_t>, 3> counts_{};
+  // Reuse a receipt slot only after its previous node is acknowledged or
+  // expired.
+  uint64_t sender_ = 0, receipt_ = 0, slots_ = 0;
+  std::vector<uint64_t> free_slots_;
   ThreadError error_;
   std::vector<std::unique_ptr<Cleanup>> pending_nodes_;
   int timeout_ms_, wake_;

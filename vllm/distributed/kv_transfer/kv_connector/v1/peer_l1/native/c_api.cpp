@@ -115,6 +115,17 @@ int64_t l1_owner_complete_absorb(void* owner, uint64_t num_free_blocks,
     return 0;
   });
 }
+int64_t l1_owner_worker_stats(void* owner, uint64_t* out,
+                              size_t words) noexcept {
+  return checked(
+      [&] { return handle<Owner>(owner)->take_worker_stats(out, words); });
+}
+int64_t l1_owner_take_stats(void* owner, uint64_t* out) noexcept {
+  return checked([&] {
+    handle<Owner>(owner)->take_stats(out);
+    return 0;
+  });
+}
 int64_t l1_owner_pending(void* owner) noexcept {
   return checked([&] { return handle<Owner>(owner)->pending(); });
 }
@@ -166,18 +177,31 @@ int64_t l1_relay_start(const char* endpoint, const char* const* owners,
     return reinterpret_cast<int64_t>(relay);
   });
 }
+int64_t l1_feed_stats(void* replica, uint64_t* out) noexcept {
+  return checked([&] {
+    handle<Replica>(replica)->stats(out);
+    return 0;
+  });
+}
+int64_t l1_relay_stats(void* relay, uint64_t* out) noexcept {
+  return checked([&] {
+    handle<Relay>(relay)->stats(out);
+    return 0;
+  });
+}
 int64_t l1_relay_check(void* relay) noexcept {
   return checked([&] {
     handle<Relay>(relay);
     return 0;
   });
 }
-int64_t l1_relay_stop(void* relay) noexcept {
+int64_t l1_relay_stop(void* relay, uint64_t* final_stats) noexcept {
   return checked([&] {
     std::unique_ptr<Relay> service(static_cast<Relay*>(relay));
     if (service) {
       service->stop();
       service->check_error();
+      service->stats(final_stats);
     }
     return 0;
   });
@@ -245,6 +269,12 @@ int64_t l1_cleanup_start(int timeout_ms) noexcept {
   return checked(
       [&] { return reinterpret_cast<int64_t>(new CleanupQueue(timeout_ms)); });
 }
+int64_t l1_cleanup_counts(void* queue, uint64_t* out) noexcept {
+  return checked([&] {
+    handle<CleanupQueue>(queue)->take_counts(out);
+    return 0;
+  });
+}
 int64_t l1_cleanup_drain(void* queue) noexcept {
   return checked([&] { return handle<CleanupQueue>(queue)->drain(); });
 }
@@ -259,7 +289,8 @@ int64_t l1_cleanup_pending(void* queue) noexcept {
 }
 int64_t l1_cleanup_create(void* queue, const char* endpoint, uint64_t op,
                           uint64_t epoch, uint64_t reader, uint64_t sequence,
-                          uint64_t lease_ms, void* next,
+                          uint64_t lease_ms, uint64_t audit,
+                          uint64_t hit_tokens, void* next,
                           const Credential* credential) noexcept {
   return checked([&] {
     Request request;
@@ -270,6 +301,8 @@ int64_t l1_cleanup_create(void* queue, const char* endpoint, uint64_t op,
     request.n = 0;
     if (credential) request.credential = *credential;
     auto* item = new Cleanup{handle<CleanupQueue>(queue), endpoint, request};
+    item->audit = audit;
+    item->hit_tokens = hit_tokens;
     item->batch_next = static_cast<Cleanup*>(next);
     if (lease_ms)
       item->expires = Clock::now() + std::chrono::milliseconds(lease_ms);

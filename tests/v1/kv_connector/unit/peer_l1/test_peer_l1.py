@@ -88,6 +88,7 @@ from vllm.v1.core.kv_cache_utils import (
     init_none_hash,
     make_block_hash_with_group_id,
 )
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.engine import EngineCoreOutputs
 from vllm.v1.metrics.prometheus import unregister_vllm_metrics
 from vllm.v1.metrics.stats import SchedulerStats
@@ -171,6 +172,39 @@ def test_out_of_range_grant_recomputes_and_returns_pins(remote_scheduler):
     wait_published(scheduler, keys)
     assert scheduler.match(request, 0) == (0, False)
     wait_until(lambda: owner.refs == 0)
+    scheduler.allocated(request, remote_scheduler.manager.empty_kv_cache_blocks, 0)
+    scheduler.build({request.request_id: 256})
+    request.num_computed_tokens = 256
+    scheduler.build({request.request_id: 768})
+    counters = scheduler.get_stats().data["counters"]
+    assert counters["grant_attempts"] == counters["grant_outcomes,refused"] == 1
+    assert counters["grant_blocks,refused"] == 4
+    assert counters["grant_recomputed_tokens,refused"] == 1024
+
+
+def test_grant_outcomes_distinguish_missing_gated_and_empty_replies(
+    remote_scheduler,
+):
+    reader, owner = remote_scheduler.scheduler, remote_scheduler.owner
+    req = make_request("outcomes", list(range(33)), 4, sha256)
+    keys = prefix_keys(req, 32)
+    owner.publish([k[:8] + bytes(24) for k in keys], list(range(1, len(keys) + 1)))
+    wait_published(reader, keys)
+    assert reader.match(req, 0) == (0, False)
+    owner.set_gate(False)
+    assert reader.match(req, 0) == (0, False)
+    assert owner.freeze()
+    assert reader.match(req, 0) == (0, False)
+    reader.allocated(req, remote_scheduler.manager.empty_kv_cache_blocks, 0)
+    reader.build({req.request_id: 16})
+    reader.finished(req.request_id)
+    counts = reader.get_stats().data["counters"]
+    assert counts["grant_attempts"] == 3
+    for outcome in ("missing_keys", "gate_refusal", "refused"):
+        assert counts[f"grant_outcomes,{outcome}"] == 1
+        assert counts[f"grant_blocks,{outcome}"] == len(keys)
+    # Three refusals overlap; only the first chunk ran before cancellation.
+    assert counts["grant_recomputed_tokens,missing_keys"] == 16
 
 
 def test_worker_metadata_reports_the_newest_completed_step(peer_config, monkeypatch):
@@ -283,7 +317,7 @@ def composed_match(peer_config, *, pd_tokens):
 def test_pd_selection_cancels_the_peer_grant(peer_config):
     with composed_match(peer_config, pd_tokens=16) as match:
         match.allocate(16)
-        assert not match.peer.build_connector_meta(None).jobs
+        assert not match.peer.build_connector_meta(SchedulerOutput.make_empty()).jobs
         wait_until(lambda: match.owner.refs == 0)
         assert match.peer.get_num_new_matched_tokens(match.request, 0) == (64, False)
 
@@ -304,7 +338,7 @@ def test_peer_rejects_allocation_for_a_different_prefix_length(peer_config):
 def test_peer_selected_without_a_pd_hit(peer_config):
     with composed_match(peer_config, pd_tokens=0) as match:
         match.allocate(64)
-        assert match.peer.build_connector_meta(None).jobs
+        assert match.peer.build_connector_meta(SchedulerOutput.make_empty()).jobs
 
 
 @pytest.mark.parametrize("peer_config", [{"moe": True}], indirect=True)
@@ -568,11 +602,18 @@ def test_fan_in_waits_for_owner_progress_with_a_fixed_deadline(
                 assert reader.match(request, 0) == (None, False)
         for reader, request in pending:
             assert reader.match(request, 32) == (0, False)
+        for reader in readers:
+            counts = reader.get_stats().data["counters"]
+            assert counts["grant_attempts"] == 1 + int(reader is first_reader)
+            assert counts.get("grant_outcomes,busy_deadline", 0) == 0
         if stalled:
             clock.advance(1.001)
             for reader, request in pending:
                 assert reader.match(request, 0) == (0, False)
                 assert reader.match(request, 0) == (0, False)
+                counts = reader.get_stats().data["counters"]
+                assert counts["grant_outcomes,busy_deadline"] == 1
+                assert counts["grant_blocks,busy_deadline"] == 10
         else:
             for reader, request in pending:
                 owner.absorb()

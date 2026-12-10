@@ -221,7 +221,7 @@ class PeerL1Connector(KVConnectorBase_V1, SupportsHMA):
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
         assert self._scheduler is not None
-        return self._scheduler.build()
+        return self._scheduler.build(scheduler_output.num_scheduled_tokens)
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         assert self._scheduler is not None

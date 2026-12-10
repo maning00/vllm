@@ -113,6 +113,43 @@ def test_multiple_block_hashes_share_one_pin(owner_resources):
     assert channel.acquire_exact([b]) is None
 
 
+def test_cleanup_receipt_distinguishes_retry_from_second_logical_release(
+    owner_resources,
+):
+    owner, channel = owner_resources.owner, owner_resources.channel
+    key = make_peer_key(b"pin")
+    owner.publish([key], [1])
+    grants = [channel.acquire_exact([key]) for _ in range(2)]
+    assert owner.refs == 2
+    first, second = grants
+    with control_socket(owner.endpoint) as sock, sock.makefile("rb") as stream:
+
+        def cleanup(grant, flags, receipt):
+            sock.sendall(
+                control_header(
+                    Operation.CLEANUPS,
+                    owner.epoch,
+                    reader=42,
+                    n=1,
+                    credential=channel.cleanup.credential,
+                )
+                + struct.pack("<4Q", grant.reader, grant.sequence, flags, receipt)
+            )
+            assert stream.read(16) == struct.pack("<2Q", owner.epoch, 0)
+
+        # Replay the identical drained cleanup, then reuse the acknowledged slot.
+        for _ in range(2):
+            cleanup(first, 3, 1)
+        assert owner.refs == 1
+        cleanup(second, 4, 2)
+        cleanup(first, 3, 3)
+    assert owner.refs == 0
+    stats = owner.take_stats()
+    assert stats["owner_drained"] == stats["owner_cancelled"] == 1
+    assert stats["owner_cleanup_without_pin"] == 1
+    assert stats["owner_missing_pin"] == stats["owner_live_grants"] == 0
+
+
 def test_pin_window_absorb_release_and_wakeup(owner_resources):
     owner, channel = owner_resources.owner, owner_resources.channel
     cleanup = channel.cleanup
@@ -1086,7 +1123,19 @@ def placement_frame(seq, snapshot, generation, window, capacity, events=()):
 def feed_reader(stack, endpoint, session, auth=bytes(32)):
     sock = stack.enter_context(control_socket(endpoint))
     sock.sendall(control_header(Operation.SUBSCRIBE, session, credential=auth))
+    sock.settimeout(15)
     return sock
+
+
+def read_envelope(stream, session, kind):
+    while True:
+        magic, actual, slot, record, timestamp = struct.unpack(
+            "<QQIIQ", stream.read(32)
+        )
+        assert magic == 0x4C31464545443032 and actual == session and slot == 0
+        if record != 2 or kind == 2:
+            assert record == kind
+            return timestamp
 
 
 def test_relay_attach_cursor_empty_updates_and_upstream_gap():
@@ -1124,8 +1173,7 @@ def test_relay_attach_cursor_empty_updates_and_upstream_gap():
         assert_control_closed(feed_reader(stack, feed, relay.session))
         wire = feed_reader(stack, feed, relay.session, auth)
         stream = stack.enter_context(wire.makefile("rb"))
-        envelope = struct.pack("<QQII", 0x4C31464545443031, relay.session, 0, 0)
-        assert stream.read(24) == envelope
+        read_envelope(stream, relay.session, 0)
         assert struct.unpack("<8Q", stream.read(64)) == (
             SUBSCRIPTION_MAGIC,
             37,
@@ -1148,15 +1196,14 @@ def test_relay_attach_cursor_empty_updates_and_upstream_gap():
         ]
         owner.sendall(b"".join(frames))
         for frame in frames:
-            assert stream.read(len(envelope) + len(frame)) == envelope + frame
+            read_envelope(stream, relay.session, 0)
+            assert stream.read(len(frame)) == frame
         wait_until(lambda: reader.capacity(0) == 0 and reader.generation(0) == 3)
         assert reader.query([a, b]).ravel().tolist() == [0, 1]
         assert reader.pin_window(0) == 4
 
         owner.sendall(placement_frame(12, 0, 4, 4, 9, [(12, 11, 1)]))
-        assert stream.read(24) == struct.pack(
-            "<QQII", 0x4C31464545443031, relay.session, 0, 1
-        )
+        read_envelope(stream, relay.session, 1)
         owner = accept_snapshot_request()
         wait_until(lambda: reader.try_query_any([b]) is None)
         assert not reader.query([b]).any()
@@ -1231,14 +1278,14 @@ def test_reader_backlog_overflow_closes_and_recovers_from_a_smaller_snapshot():
         peers = [(o.endpoint, o.epoch, 16) for o in owners]
         # Fits two snapshot headers plus two events in total.
         relay = native.PlacementRelay(
-            endpoint, peers, credential=auth, backlog_bytes=224
+            endpoint, peers, credential=auth, backlog_bytes=240
         )
         stack.callback(relay.close)
         reader = PlacementReplica(
             peers, credential=auth, feed=(endpoint, relay.session)
         )
         stack.callback(reader.close)
-        keys = [make_peer_key(bytes([i])) for i in range(9)]
+        keys = [make_peer_key(bytes([i])) for i in range(10)]
         wait_until(lambda: reader.try_query_any(keys) is not None)
         for i in range(3):
             owner.publish([keys[i]], [i + 1])
@@ -1250,15 +1297,18 @@ def test_reader_backlog_overflow_closes_and_recovers_from_a_smaller_snapshot():
         wait_until(lambda: not reader.query(keys[:1]).any())
         reader_wire = feed_reader(stack, endpoint, relay.session)
         stream = stack.enter_context(reader_wire.makefile("rb"))
-        assert len(stream.read(224)) == 224
-        # A six-event delta also overflows an attached reader.
-        owner.publish(keys[3:], list(range(4, 10)))
-        assert_control_closed(reader_wire)
+        assert len(stream.read(240)) == 240
+        # A seven-event delta also overflows an attached reader.
+        owner.publish(keys[3:], list(range(4, 11)))
+        # A loaded test process can leave the reader idle before publishing.
+        heartbeat = struct.pack("<QQIIQ", 0x4C31464545443032, relay.session, 0, 2, 0)
+        rest = stream.read()
+        assert (heartbeat * (len(rest) // len(heartbeat) + 1)).startswith(rest)
         wait_until(lambda: not reader.query(keys).any())
         assert reader.try_query_any(keys) is None
-        for block in range(2, 8):
+        for block in range(2, 9):
             owner.retire(block, RETIRE_UNPUBLISH_ONLY)
-        wait_until(lambda: reader.query(keys)[:, 0].tolist() == [0] * 7 + [1, 1])
+        wait_until(lambda: reader.query(keys)[:, 0].tolist() == [0] * 8 + [1, 1])
 
 
 def test_feed_heartbeat_and_silent_connection_masks_ready_peer():
@@ -1269,12 +1319,7 @@ def test_feed_heartbeat_and_silent_connection_masks_ready_peer():
         heartbeat = stack.enter_context(
             feed_reader(stack, endpoint, relay.session).makefile("rb")
         )
-        assert struct.unpack("<QQII", heartbeat.read(24)) == (
-            0x4C31464545443031,
-            relay.session,
-            0,
-            2,
-        )
+        read_envelope(heartbeat, relay.session, 2)
 
         listener = stack.enter_context(
             socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1292,10 +1337,11 @@ def test_feed_heartbeat_and_silent_connection_masks_ready_peer():
         assert stream.read(80) == control_header(Operation.SUBSCRIBE, relay.session)
         key = struct.pack("<4Q", 11, 0, 0, 0)
         wire.sendall(
-            struct.pack("<QQII", 0x4C31464545443031, relay.session, 0, 0)
+            struct.pack("<QQIIQ", 0x4C31464545443032, relay.session, 0, 0, 0)
             + placement_frame(1, 1, 1, 2, 3, [(1, 11, 1)])
         )
-        wait_until(lambda: reader.query([key]).all())
+        wait_until(lambda: reader.feed_stats()["feed_frames_applied"] == 1, timeout=15)
+        wire.settimeout(15)
         assert stream.read(1) == b""
         assert not reader.query([key]).any()
         assert reader.try_query_any([key]) is None

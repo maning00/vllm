@@ -72,6 +72,9 @@ class RpcServer {
       case Operation::AcquireDeferredLeased:
         limit = max_acquire_keys_;
         break;
+      case Operation::WorkerStats:
+        limit = kMaxWorkerStatRecords;
+        break;
       case Operation::Cleanups:
         limit = kMaxCleanupRecords;
         break;

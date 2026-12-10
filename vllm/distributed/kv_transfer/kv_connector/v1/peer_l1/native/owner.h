@@ -41,7 +41,14 @@ namespace vllm::peer_l1 {
     "immediate")                                                              \
   X(owner_deferred_reject_gate, "counter", "owner_rejections", "gate",        \
     "deferred")                                                               \
+  X(owner_drained, "counter", "owner_drained_cleanups", "", "")               \
+  X(owner_cancelled, "counter", "owner_unsubmitted_cancellations", "", "")    \
+  X(owner_missing_pin, "counter", "owner_missing_pin_violations", "", "")     \
+  X(owner_cleanup_without_pin, "counter",                                     \
+    "owner_cleanup_without_pin_violations", "", "")                           \
+  X(owner_expired_pin, "counter", "owner_expired_pins", "", "")               \
   X(owner_reserve, "internal", "", "", "")                                    \
+  X(owner_live_grants, "gauge", "owner_live_grants", "", "")                  \
   X(owner_subscriptions, "internal", "", "", "")                              \
   X(owner_snapshot_scans, "internal", "", "", "")                             \
   X(owner_snapshot_builds, "internal", "", "", "")                            \
@@ -98,7 +105,13 @@ class Owner {
   FlatMap<PeerKey, int64_t, PeerKeyHash> directory_;
   std::map<GrantId, Grant> grants_;
   // Reject replayed acquires after their grants have finished.
-  std::map<uint64_t, uint64_t> completed_;
+  struct Completion {
+    uint64_t sequence = 0;
+    int64_t refusal = 0;
+  };
+  std::map<uint64_t, Completion> completed_;
+  std::map<std::pair<uint64_t, uint64_t>, uint64_t> receipts_;
+
   std::set<std::pair<Clock::time_point, GrantId>> expirations_;
   std::vector<int64_t> dirty_;
   std::vector<int64_t> pin_window_block_ids_;
@@ -130,6 +143,7 @@ class Owner {
   int lease_ms_;
   int wake_;
   size_t log_capacity_;
+  std::vector<WireRecord> worker_stats_;
   std::vector<int64_t> descriptor_;
   std::vector<int64_t> members_;
   Credential credential_{};
@@ -450,7 +464,14 @@ class Owner {
     }
   }
   uint8_t& deferred_pending_flag_locked() { return published_[blocks_.size()]; }
-  void finish_locked(GrantId id, bool consumed = false) {
+  void take_stats_locked(uint64_t* stats) {
+    std::copy(stats_.begin(), stats_.end(), stats);
+    std::fill(stats_.begin(), stats_.begin() + owner_reserve, 0);
+  }
+  enum class PinState { Absent, Held, Broken };
+  PinState finish_locked(GrantId id, bool consumed = false,
+                         int64_t refusal = 0) {
+    auto pins = PinState::Absent;
     auto saved = grants_.find(id);
     if (saved != grants_.end()) {
       auto& grant = saved->second;
@@ -459,8 +480,13 @@ class Owner {
       if (grant.leased)
         expirations_.erase(
             {grant.created + std::chrono::milliseconds(lease_ms_), id});
+      if (!grant.unique_block_ids.empty()) {
+        --stats_[owner_live_grants];
+        pins = PinState::Held;
+      }
       for (auto block_id : grant.unique_block_ids) {
         auto& state = blocks_[block_id];
+        if (!state.pins) pins = PinState::Broken;
         --state.pins;
         --refs_;
         if (!state.pins && !state.absorbed)
@@ -472,15 +498,32 @@ class Owner {
       }
       grants_.erase(saved);
     }
-    completed_[id.first] = std::max(completed_[id.first], id.second);
+    auto& completed = completed_[id.first];
+    if (id.second >= completed.sequence) completed = {id.second, refusal};
     update_protection_stats_locked();
+    if (pins == PinState::Broken) ++stats_[owner_missing_pin];
+    return pins;
   }
   void expire() {
     std::lock_guard<std::mutex> lock(mutex_);
     auto now = lease_now();
     while (!expirations_.empty() && expirations_.begin()->first <= now) {
       auto id = expirations_.begin()->second;
+      ++stats_[owner_expired_pin];
       finish_locked(id);
+    }
+  }
+  void cleanup_locked(uint64_t sender, const WireRecord& record) {
+    GrantId id{record[0], record[1]};
+    auto pins = finish_locked(id, record[2] & kCleanupConsumed);
+    if (!(record[2] & (kCleanupDrained | kCleanupUnsubmitted))) return;
+    auto& receipt = receipts_[{sender, record[2] >> 3}];
+    if (record[3] <= receipt) return;
+    receipt = record[3];
+    if (pins == PinState::Absent) {
+      ++stats_[owner_cleanup_without_pin];
+    } else if (pins == PinState::Held) {
+      ++stats_[record[2] & kCleanupDrained ? owner_drained : owner_cancelled];
     }
   }
   std::vector<int64_t> dispatch(const Request& request,
@@ -491,10 +534,13 @@ class Owner {
                                              : std::vector<int64_t>{};
     if (request.op == Operation::Members)
       return members_.size() <= request.n ? members_ : std::vector<int64_t>{};
+    if (request.op == Operation::WorkerStats) {
+      worker_stats_ = records;
+      return {};
+    }
     GrantId id{request.reader, request.sequence};
     if (request.op == Operation::Cleanups) {
-      for (const auto& record : records)
-        finish_locked({record[0], record[1]}, record[2] == kCleanupConsumed);
+      for (const auto& record : records) cleanup_locked(request.reader, record);
       return {};
     }
     if (request.op == Operation::Release || request.op == Operation::Cancel) {
@@ -509,7 +555,10 @@ class Owner {
                  ? saved->second.block_ids
                  : std::vector<int64_t>{control_reply_head(generation_),
                                         kGrantQueued};
-    if (frozen_ || request.sequence <= completed_[request.reader] ||
+    auto completed = completed_[request.reader];
+    if (request.sequence == completed.sequence && completed.refusal)
+      return {control_reply_head(generation_), completed.refusal};
+    if (frozen_ || request.sequence <= completed.sequence ||
         peer_keys.empty() || peer_keys.size() > pin_cap_)
       return {};
     if (!gate_open_) {
@@ -519,7 +568,7 @@ class Owner {
     std::set<int64_t> unique;
     for (auto& peer_key : peer_keys) {
       auto* block_id = directory_.find(peer_key);
-      if (!block_id) return {};
+      if (!block_id) return {control_reply_head(generation_), kGrantMissing};
       result.push_back(*block_id);
       unique.insert(*block_id);
     }
@@ -582,6 +631,7 @@ class Owner {
       grants_.erase(inserted.first);
       throw;
     }
+    ++stats_[owner_live_grants];
     for (auto block_id : unique) {
       auto& state = blocks_[block_id];
       protect_locked(state);
@@ -694,6 +744,17 @@ class Owner {
     server_.reset();
     close(subscription_fd_);
     close(wake_);
+  }
+  size_t take_worker_stats(uint64_t* out, size_t words) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    size_t n = worker_stats_.size() * 4;
+    if (n == words) memcpy(out, worker_stats_.data(), n * sizeof(uint64_t));
+    worker_stats_.clear();
+    return n;
+  }
+  void take_stats(uint64_t* stats) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    take_stats_locked(stats);
   }
   void check_error() const {
     subscription_error_.check();
@@ -808,7 +869,11 @@ class Owner {
           num_additional_protected_blocks);
       if (rejected) {
         ++stats_[*rejected];
-        finish_locked(id);
+        finish_locked(
+            id, false,
+            *rejected == owner_deferred_reject_missing_peer_key ? kGrantMissing
+            : *rejected == owner_deferred_reject_gate ? kDeferredGateRefusal
+                                                      : 0);
         continue;
       }
       if (grant.deferred_leased)
@@ -819,6 +884,7 @@ class Owner {
       grant.leased = grant.deferred_leased;
       grant.block_ids = std::move(result);
       grant.unique_block_ids.assign(unique.begin(), unique.end());
+      ++stats_[owner_live_grants];
       free_block_budget -= cost;
       for (auto block_id : unique) {
         protect_locked(blocks_[block_id]);
@@ -872,8 +938,7 @@ class Owner {
     stats_[owner_reserve] = pin_window_;
     stats_[owner_effective_pin_window] = pin_window_;
     update_protection_stats_locked();
-    std::copy(stats_.begin(), stats_.end(), stats);
-    std::fill(stats_.begin(), stats_.begin() + owner_reserve, 0);
+    take_stats_locked(stats);
     ++generation_;
     return n;
   }

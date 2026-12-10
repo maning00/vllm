@@ -5,13 +5,16 @@
 import hashlib
 import time
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from .native import (
     CONTROL_REPLY_BASE,
     CONTROL_REPLY_WORDS,
+    DEFERRED_GATE_REFUSAL,
     GRANT_GATED,
+    GRANT_MISSING,
     GRANT_QUEUED,
     RPC_TIMEOUT_MS,
     CleanupQueue,
@@ -21,6 +24,9 @@ from .native import (
     library,
     peer_key_array,
 )
+
+if TYPE_CHECKING:
+    from .stats import PeerL1Stats
 
 
 def make_peer_key(block_hash: bytes) -> bytes:
@@ -49,6 +55,7 @@ def _enqueue_release(
     lease_s: float | None,
     *,
     consumed: bool = False,
+    submitted: bool | None = None,
 ) -> None:
     cleanup.enqueue(
         cleanup.create(
@@ -57,12 +64,15 @@ def _enqueue_release(
             reader,
             sequence,
             consumed=consumed,
+            submitted=submitted,
             lease_ms=int((lease_s or 0) * 1000),
         )
     )
 
 
-def release_grant(cleanup: CleanupQueue, grant: Grant, consumed: bool = True) -> None:
+def release_grant(
+    cleanup: CleanupQueue, grant: Grant, consumed: bool = True, submitted: bool = True
+) -> None:
     _enqueue_release(
         cleanup,
         grant.endpoint,
@@ -71,6 +81,7 @@ def release_grant(cleanup: CleanupQueue, grant: Grant, consumed: bool = True) ->
         grant.sequence,
         grant.lease_s,
         consumed=consumed,
+        submitted=submitted,
     )
 
 
@@ -112,6 +123,7 @@ class NativeOwnerChannel:
         timeout_ms: int = RPC_TIMEOUT_MS,
         *,
         lease_s: float | None = None,
+        stats: "PeerL1Stats | None" = None,
     ):
         self.endpoint = endpoint
         self.epoch = epoch
@@ -119,6 +131,9 @@ class NativeOwnerChannel:
         self.cleanup = cleanup
         self.timeout_ms = timeout_ms
         self.lease_s = lease_s
+        self.stats = stats
+        self._timer = "grant_tcp" if endpoint.startswith("tcp://") else "grant_unix"
+        self.refusal = "refused"
         self._sequence = 0
         self._lib = library()
         self._credential = credential_array(cleanup.credential)
@@ -128,6 +143,7 @@ class NativeOwnerChannel:
     ) -> tuple[int, np.ndarray]:
         peer_key_words = peer_key_array(peer_keys)
         out = np.empty(max(CONTROL_REPLY_WORDS, len(peer_keys)), dtype=np.int64)
+        started = time.perf_counter_ns()
         result = self._lib.l1_owner_rpc(
             self.endpoint.encode(),
             op,
@@ -140,6 +156,8 @@ class NativeOwnerChannel:
             timeout_ms,
             self._credential.ctypes.data,
         )
+        if self.stats is not None:
+            self.stats.observe_ns(self._timer, time.perf_counter_ns() - started)
         return result, out
 
     def acquire_exact(
@@ -177,8 +195,15 @@ class NativeOwnerChannel:
             peer_keys,
             self.timeout_ms if timeout_ms is None else timeout_ms,
         )
+        self.refusal = "refused"
         if n == CONTROL_REPLY_WORDS and out[0] <= CONTROL_REPLY_BASE:
             generation = CONTROL_REPLY_BASE - int(out[0])
+            if out[1] == DEFERRED_GATE_REFUSAL:
+                self.refusal = "gate_refusal"
+                return None
+            if out[1] == GRANT_MISSING:
+                self.refusal = "missing_keys"
+                return None
             if out[1] == GRANT_GATED:
                 raise OwnerGated()
             if out[1] == GRANT_QUEUED:
@@ -200,7 +225,15 @@ class NativeOwnerChannel:
             lease_s=self.lease_s,
         )
 
-    def cancel_unsubmitted(self, sequence: int) -> None:
+    def cancel_unsubmitted(self, sequence: int, *, reason: str | None = None) -> None:
+        if reason and self.stats is not None:
+            self.stats.inc("reader_cancelled_grants", reason=reason)
         _enqueue_release(
-            self.cleanup, self.endpoint, self.epoch, self.reader, sequence, self.lease_s
+            self.cleanup,
+            self.endpoint,
+            self.epoch,
+            self.reader,
+            sequence,
+            self.lease_s,
+            submitted=False if reason else None,
         )

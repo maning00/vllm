@@ -11,8 +11,20 @@
 
 namespace vllm::peer_l1 {
 class Relay {
+  enum {
+    Frames,
+    Bytes,
+    Readers,
+    Attaches,
+    Overflows,
+    Invalidations,
+    Heartbeats,
+    Count
+  };
+  FeedStats<Count> stats_;
   struct Slot : Cursor {
     OwnerSubscription upstream;
+    uint64_t updates = 0;
     Frame frame{};
     std::unordered_set<uint64_t> prefixes;
     bool apply(const Frame& update, const std::vector<Event>& events) {
@@ -33,7 +45,10 @@ class Relay {
   struct Reader : SubscriberSocket {
     std::deque<Packet> queue;
     size_t offset = 0, unsent = 0;
-    bool attached = false;
+    FeedStats<Count>* stats = nullptr;
+    ~Reader() {
+      if (stats) --stats->values[Readers];
+    }
     bool pending() const { return !queue.empty(); }
     void enqueue(Packet packet) {
       if (!pending()) progress = Clock::now();
@@ -45,10 +60,17 @@ class Relay {
       while (pending() && budget) {
         auto& packet = *queue.front();
         auto before = offset;
-        if (!send(fd, packet.data(), packet.size(), offset, budget))
-          return false;
+        bool ok = send(fd, packet.data(), packet.size(), offset, budget);
+        stats->values[Bytes] += offset - before;
+        if (!ok) return false;
         unsent -= offset - before;
         if (offset < packet.size()) break;
+        Envelope envelope;
+        memcpy(&envelope, packet.data(), sizeof(envelope));
+        ++stats->values[envelope.kind == FeedRecord::Frame ? Frames
+                        : envelope.kind == FeedRecord::Heartbeat
+                            ? Heartbeats
+                            : Invalidations];
         offset = 0;
         queue.pop_front();
       }
@@ -69,8 +91,10 @@ class Relay {
            (frame ? sizeof(Frame) + frame->n * sizeof(Event) : 0);
   }
   Packet packet(uint32_t id, const Frame* frame, const Event* events,
-                FeedRecord empty = FeedRecord::Invalidate) const {
+                FeedRecord empty = FeedRecord::Invalidate,
+                uint64_t received_us = 0) const {
     Envelope envelope{};
+    envelope.received_us = received_us;
     envelope.session = session_;
     envelope.slot = id;
     envelope.kind = frame ? FeedRecord::Frame : empty;
@@ -93,7 +117,10 @@ class Relay {
       Frame frame = slot.frame;
       frame.snapshot = 1;
       frame.n = slot.prefixes.size();
-      if (packet_size(&frame) > backlog_ - reader.unsent) return false;
+      if (packet_size(&frame) > backlog_ - reader.unsent) {
+        ++stats_.values[Overflows];
+        return false;
+      }
       if (!snapshots[id]) {
         std::vector<Event> entries;
         entries.reserve(frame.n);
@@ -103,22 +130,27 @@ class Relay {
       }
       reader.enqueue(snapshots[id]);
     }
-    reader.attached = true;
+    reader.stats = &stats_;
+    ++stats_.values[Readers];
+    ++stats_.values[Attaches];
     return true;
   }
   void broadcast(Subscribers<Reader>& readers, uint32_t id, const Frame* frame,
-                 const Event* events) {
+                 const Event* events, uint64_t received_us = 0) {
     Packet shared;
     size_t bytes = packet_size(frame);
     for (auto it = readers.begin(); it != readers.end();) {
       auto& reader = it->second;
-      if (reader.attached) {
+      if (reader.stats) {
         if (bytes > backlog_ - reader.unsent) {
+          ++stats_.values[Overflows];
           close(it->first);
           it = readers.erase(it);
           continue;
         }
-        if (!shared) shared = packet(id, frame, events);
+        if (!shared)
+          shared =
+              packet(id, frame, events, FeedRecord::Invalidate, received_us);
         reader.enqueue(shared);
       }
       ++it;
@@ -142,10 +174,13 @@ class Relay {
         std::vector<Packet> snapshots;
         readers.service(
             ready, upstream, credential_, [&](int fd, Reader& reader) {
-              if (!reader.attached && !attach(reader, snapshots)) return false;
+              if (!reader.stats && !attach(reader, snapshots)) return false;
               if (!reader.pending() && Clock::now() - reader.progress >=
                                            std::chrono::milliseconds(250)) {
-                if (heartbeat->size() > backlog_) return false;
+                if (heartbeat->size() > backlog_) {
+                  ++stats_.values[Overflows];
+                  return false;
+                }
                 reader.enqueue(heartbeat);
               }
               return reader.flush(fd);
@@ -155,8 +190,10 @@ class Relay {
           slot.upstream.service(
               ready[upstream + id].revents, slot, false,
               [&](const Frame& frame, const auto& events) {
+                auto received_us =
+                    slot.updates++ % 64 == 0 ? wall_time_us() : 0;
                 if (!slot.apply(frame, events)) return false;
-                broadcast(readers, id, &frame, events.data());
+                broadcast(readers, id, &frame, events.data(), received_us);
                 return true;
               },
               [&] {
@@ -196,6 +233,7 @@ class Relay {
       throw;
     }
   }
+  void stats(uint64_t* out) const { stats_.snapshot(out); }
   uint64_t session() const { return session_; }
   void check_error() const { error_.check(); }
   void stop() {

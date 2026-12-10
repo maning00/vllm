@@ -66,6 +66,7 @@ class CopyJob:
     blocks: tuple[tuple[int, int, int], ...]
     request_id: str = ""
     memory: PeerMemory | None = None
+    tokens: int = 0
 
 
 @dataclass

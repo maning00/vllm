@@ -127,7 +127,7 @@ def test_rdma_reads_copy_mapped_bytes_across_post_boundaries(peer_config, monkey
         rdma, "fetch_descriptor", lambda *args, **kw: msgspec.json.encode(remote)
     )
     grant = Grant(remote.endpoint, remote.epoch, 1, 1, (), time.monotonic(), 30)
-    receives = AsyncReceives(lambda grant, consumed: None)
+    receives = AsyncReceives(lambda grant, consumed, submitted: None)
     read = receives.add(CopyJob(1, grant, COPY_BLOCKS, "copy", remote), 1)
     session = make_session(
         Provider(), remote, credential=b"", transport=Provider, plan=example.plan
@@ -417,7 +417,9 @@ def test_scheduler_resumes_async_loads_for_both_five_group_layouts(
     )
     job = scheduled.kv_connector_metadata.jobs[0]
     released: list[tuple[Grant, bool]] = []
-    receives = AsyncReceives(lambda grant, consumed: released.append((grant, consumed)))
+    receives = AsyncReceives(
+        lambda grant, consumed, submitted: released.append((grant, consumed))
+    )
     read = receives.add(job, 1.0)
     assert read.begin()
     read.complete(True, drained=True)
@@ -441,7 +443,9 @@ def test_real_scheduler_quarantines_late_dma_across_request_lifecycles(
     job = scheduled.kv_connector_metadata.jobs[0]
     targets = {target for _, _, target in job.blocks}
     released: list[tuple[Grant, bool]] = []
-    receives = AsyncReceives(lambda grant, consumed: released.append((grant, consumed)))
+    receives = AsyncReceives(
+        lambda grant, consumed, submitted: released.append((grant, consumed))
+    )
     read = receives.add(job, 1.0)
     assert read.begin()
     late: Future[bool] = Future()
@@ -643,7 +647,9 @@ def test_failed_rdma_admission_retries_ipc_without_reusing_quarantined_blocks(
     monkeypatch.setattr(policy, "monotonic", lambda: now[0])
     first_job = scheduled.kv_connector_metadata.jobs[0]
     released: list[tuple[Grant, bool]] = []
-    receives = AsyncReceives(lambda grant, consumed: released.append((grant, consumed)))
+    receives = AsyncReceives(
+        lambda grant, consumed, submitted: released.append((grant, consumed))
+    )
     first = receives.add(first_job, 1.0)
     assert first.begin()
     first.complete(False, drained=False)
@@ -681,7 +687,7 @@ def test_quarantine_budget_stops_rdma_but_preserves_ipc_and_recovers_on_drain(
     scheduled = setup.schedule((1280, True))
     now = [0.0]
     monkeypatch.setattr(policy, "monotonic", lambda: now[0])
-    receives = AsyncReceives(lambda grant, consumed: None)
+    receives = AsyncReceives(lambda grant, consumed, submitted: None)
     read = receives.add(scheduled.kv_connector_metadata.jobs[0], 1.0)
     assert read.begin()
     late: Future[bool] = Future()
@@ -1035,8 +1041,9 @@ def test_index_reregisters_live_instances_and_versions_owner_epochs(tcp_members)
 
 
 def test_index_outage_cancels_deferred_and_busy_waits_preserves_grant(
-    peer_config, tcp_members, monkeypatch
+    peer_config, tcp_members, monkeypatch, clock
 ):
+    monkeypatch.setattr(policy, "monotonic", clock)
     auth = tcp_members.credential
     owner, peer = tcp_members.create(rank=1, pin_window=5)
     with ExitStack() as stack:

@@ -22,7 +22,7 @@ from .native import (
     NativeOwner,
 )
 from .session import make_peer_key
-from .stats import PeerL1Stats
+from .stats import WORKER_COUNTERS, PeerL1Stats
 
 # Keep reserve at or below one eighth of the remaining allocatable blocks.
 _RESERVE_DIVISOR = 9
@@ -252,11 +252,17 @@ class PeerOwner:
             owner.complete_absorb(num_free_blocks)
             owner_stats = owner.absorb_stats()
         self._reserve = owner_stats["owner_reserve"]
+        self._record_stats(owner, owner_stats)
+
+    def _record_stats(self, owner: NativeOwner, owner_stats: dict[str, int]) -> None:
         for key, kind, family, reason, stage in owner.stat_schema:
             value = owner_stats[key]
             if kind == "counter":
                 if value:
-                    self._stats.inc(family, value, reason=reason, stage=stage)
+                    if reason:
+                        self._stats.inc(family, value, reason=reason, stage=stage)
+                    else:
+                        self._stats.inc(family, value)
             elif kind == "gauge":
                 self._stats.gauge(family, value)
 
@@ -297,7 +303,23 @@ class PeerOwner:
 
     def close(self) -> None:
         if self.native is not None:
+            tail = self.native.take_worker_tail(len(WORKER_COUNTERS) + 1)
+            if tail:
+                self._stats.gauge("worker_pending_cleanups", tail.pop())
+                self._stats.aggregate(
+                    PeerL1Stats(
+                        {
+                            "counters": {
+                                key: value
+                                for key, value in zip(WORKER_COUNTERS, tail)
+                                if value
+                            }
+                        }
+                    )
+                )
+            self._record_stats(self.native, self.native.take_stats())
             self.native.close()
+            self.native = None
         if self.pool is not None:
             self.pool.lease_guard = None
             self.decode.close(self.pool)
