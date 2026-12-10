@@ -22,6 +22,7 @@ class Replica {
   };
   struct Peer : Cursor {
     size_t entries = 0;
+    bool invalidated = false;
   };
   static constexpr size_t kShards = 64;
   static constexpr size_t kMaxBitmapPeers = 64;
@@ -33,6 +34,7 @@ class Replica {
     std::atomic<bool> ready{false};
   };
   std::unique_ptr<PeerStatus[]> status_;
+  std::atomic<bool> invalidations_{false};
   ThreadError error_;
   std::atomic<bool> stop_{false};
   std::thread thread_;
@@ -158,7 +160,15 @@ class Replica {
             });
     }
   }
-  void feed(Subscription& socket) {
+  void mask_feed_peer(size_t peer) {
+    if (status_[peer].ready.load(std::memory_order_relaxed)) {
+      peers_[peer].invalidated = true;
+      invalidations_.store(true, std::memory_order_release);
+    }
+    invalidate(peer);
+  }
+  void feed(Subscription& socket, std::vector<Cursor>& slots,
+            const std::vector<int64_t>& mapping) {
     Envelope envelope{};
     size_t header = 0;
     FrameDecoder decoder;
@@ -166,7 +176,8 @@ class Replica {
       auto ready = socket.descriptor();
       poll(&ready, 1, kPollIntervalMs);
       bool keep = socket.service(
-          ready.revents, [&](int fd, size_t& budget, bool& partial) {
+          ready.revents,
+          [&](int fd, size_t& budget, bool& partial) {
             while (budget) {
               if (!transfer_part(fd, &envelope, sizeof(envelope), header,
                                  budget, recv_some))
@@ -174,19 +185,29 @@ class Replica {
               partial = header != 0;
               if (header < sizeof(envelope)) break;
               if (envelope.magic != Envelope{}.magic ||
-                  envelope.session != socket.request.epoch ||
-                  envelope.slot >= peers_.size())
+                  envelope.session != socket.request.epoch)
                 return false;
+              if (envelope.kind == FeedRecord::Heartbeat) {
+                header = 0;
+                partial = false;
+                continue;
+              }
               auto id = envelope.slot;
+              if (id >= slots.size()) return false;
+              auto peer = mapping[id];
               if (envelope.kind == FeedRecord::Invalidate) {
                 std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
-                invalidate(id);
+                slots[id].sequence.reset();
+                if (peer >= 0) mask_feed_peer(peer);
               } else if (envelope.kind == FeedRecord::Frame) {
-                auto result = decoder.read(fd, budget, peers_[id]);
+                auto result = decoder.read(fd, budget, slots[id]);
                 if (result == FrameResult::Partial) break;
                 if (result != FrameResult::Complete) return false;
-                apply(id, decoder.frame, decoder.events);
-                peers_[id].sequence = decoder.frame.sequence;
+                slots[id].sequence = decoder.frame.sequence;
+                if (peer >= 0) {
+                  apply(peer, decoder.frame, decoder.events);
+                  peers_[peer].sequence = decoder.frame.sequence;
+                }
               } else {
                 return false;
               }
@@ -194,10 +215,12 @@ class Replica {
               partial = false;
             }
             return true;
-          });
+          },
+          true);
       if (!keep) {
         std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
-        for (size_t i = 0; i < peers_.size(); ++i) invalidate(i);
+        for (auto& slot : slots) slot.sequence.reset();
+        for (size_t i = 0; i < peers_.size(); ++i) mask_feed_peer(i);
         header = decoder.header = decoder.body = 0;
         socket.disconnect();
       }
@@ -214,40 +237,57 @@ class Replica {
     });
   }
 
-  Replica(const uint64_t* epochs, const uint64_t* limits, size_t n)
-      : peers_(n), status_(std::make_unique<PeerStatus[]>(n)) {
-    for (size_t i = 0; i < n; ++i) {
-      peers_[i].epoch = epochs[i];
-      peers_[i].limit = limits[i];
-    }
-  }
+  explicit Replica(size_t n)
+      : peers_(n), status_(std::make_unique<PeerStatus[]>(n)) {}
 
  public:
   void check_error() const { error_.check(); }
   Replica(const char* const* endpoints, const uint64_t* epochs,
           const uint64_t* peer_key_limits, size_t n,
           const Credential* credential)
-      : Replica(epochs, peer_key_limits, n) {
+      : Replica(n) {
     std::vector<OwnerSubscription> owners(n);
     for (size_t i = 0; i < n; ++i) {
+      peers_[i].epoch = epochs[i];
+      peers_[i].limit = peer_key_limits[i];
       owners[i].socket.configure(subscription_endpoint(endpoints[i]), epochs[i],
                                  credential);
     }
     start([this, owners = std::move(owners)]() mutable { direct(owners); });
   }
   Replica(const char* endpoint, uint64_t session, const uint64_t* epochs,
-          const uint64_t* limits, size_t n, const Credential* credential)
-      : Replica(epochs, limits, n) {
-    start(
-        [this, endpoint = std::string(endpoint), session, auth = *credential] {
-          Subscription socket;
-          socket.configure(endpoint, session, &auth);
-          feed(socket);
-        });
+          const uint64_t* limits, size_t n, const Credential* credential,
+          const int64_t* mapping, size_t peer_count)
+      : Replica(peer_count) {
+    std::vector<Cursor> slots(n);
+    for (size_t i = 0; i < n; ++i) {
+      if (mapping[i] < -1 ||
+          (mapping[i] >= 0 && size_t(mapping[i]) >= peer_count))
+        throw std::invalid_argument("Invalid Peer L1 feed slot mapping.");
+      slots[i] = {epochs[i], limits[i], std::nullopt};
+    }
+    start([this, endpoint = std::string(endpoint), session, auth = *credential,
+           slots = std::move(slots),
+           mapping = std::vector<int64_t>(mapping, mapping + n)]() mutable {
+      Subscription socket;
+      socket.configure(endpoint, session, &auth);
+      feed(socket, slots, mapping);
+    });
   }
   ~Replica() {
     stop_.store(true);
     thread_.join();
+  }
+  size_t take_invalidations(int64_t* out) {
+    if (!invalidations_.load(std::memory_order_acquire)) return 0;
+    std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
+    size_t n = 0;
+    for (size_t i = 0; i < peers_.size(); ++i) {
+      if (peers_[i].invalidated) out[n++] = i;
+      peers_[i].invalidated = false;
+    }
+    invalidations_.store(false, std::memory_order_relaxed);
+    return n;
   }
   uint64_t generation(size_t peer) const {
     if (peer >= peers_.size())

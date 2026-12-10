@@ -160,10 +160,12 @@ def library():
         "owner_thaw": [ptr, integer],
         "owner_rpc": [string, u64, u64, u64, u64, ptr, ptr, size, integer, ptr],
         "replica_start": [ptr, ptr, ptr, size, ptr],
-        "feed_replica_start": [string, u64, ptr, ptr, size, ptr],
+        "feed_replica_start": [string, u64, ptr, ptr, size, ptr, ptr, size],
         "relay_start": [string, ptr, ptr, ptr, size, ptr, size, ptr],
+        "relay_check": [ptr],
         "relay_stop": [ptr],
         "replica_stop": [ptr],
+        "replica_take_invalidations": [ptr, ptr],
         "replica_generation": [ptr, size],
         "replica_pin_window": [ptr, size],
         "replica_capacity": [ptr, size],
@@ -207,6 +209,10 @@ def credential_array(credential: bytes) -> np.ndarray:
     return np.frombuffer(credential, dtype=np.uint64)
 
 
+class DescriptorEpochChanged(ConnectionError):
+    """The descriptor endpoint now serves another owner incarnation."""
+
+
 def fetch_descriptor(
     endpoint: str,
     epoch: int,
@@ -229,6 +235,8 @@ def fetch_descriptor(
         timeout_ms,
         auth.ctypes.data,
     )
+    if n == RpcResult.EPOCH_CHANGED:
+        raise DescriptorEpochChanged("Peer L1 descriptor epoch changed.")
     if n <= 0 or not 0 <= out[0] <= (n - 1) * 8:
         raise ConnectionError(
             "Peer L1 descriptor is unavailable or the request is unauthorized."
@@ -452,6 +460,10 @@ class ReplicaPeer(NamedTuple):
     epoch: int
     peer_key_limit: int
 
+    @classmethod
+    def from_member(cls, m: "PeerMemory") -> "ReplicaPeer":
+        return cls(m.endpoint, m.epoch, m.num_blocks * max(1, len(m.geometry)))
+
 
 def _owner_arrays(peers: Sequence[tuple[str, int, int]]):
     endpoints = (ctypes.c_char_p * len(peers))(
@@ -471,8 +483,12 @@ class PlacementRelay:
         owners: Sequence[tuple[str, int, int]],
         *,
         credential: bytes,
-        backlog_bytes: int = 64 << 20,
+        backlog_bytes: int | None = None,
     ):
+        if backlog_bytes is None:
+            # Envelope, frame, and 24-byte events; allow at least one maximum delta.
+            snapshots = sum(88 + 24 * limit for _, _, limit in owners)
+            backlog_bytes = snapshots + max(snapshots // 4, 88 + 24 * (1 << 20))
         if not 0 < backlog_bytes <= _NO_LIMIT:
             raise ValueError("Peer L1 reader backlog must be a positive byte count.")
         self._lib = library()
@@ -491,6 +507,9 @@ class PlacementRelay:
         )
         self.session = session.value
 
+    def check(self) -> None:
+        self._lib.l1_relay_check(self._handle)
+
     def close(self) -> None:
         if self._handle:
             handle, self._handle = self._handle, 0
@@ -508,10 +527,7 @@ class PlacementReplica:
         cls, members: Sequence["PeerMemory"], credential: bytes
     ) -> "PlacementReplica":
         return cls(
-            [
-                ReplicaPeer(m.endpoint, m.epoch, m.num_blocks * max(1, len(m.geometry)))
-                for m in members
-            ],
+            [ReplicaPeer.from_member(m) for m in members],
             credential=credential,
         )
 
@@ -521,6 +537,7 @@ class PlacementReplica:
         *,
         credential: bytes,
         feed: tuple[str, int] | None = None,
+        peer_slots: Sequence[int | None] | None = None,
     ):
         self._lib = library()
         self._num_peers = len(peers)
@@ -536,9 +553,25 @@ class PlacementReplica:
             self._handle = self._lib.l1_replica_start(endpoints, *args)
         else:
             endpoint, session = feed
+            if peer_slots is None:
+                peer_slots = range(len(peers))
+            self._num_peers = len(peer_slots)
+            mapping = np.full(len(peers), -1, dtype=np.int64)
+            for peer, slot in enumerate(peer_slots):
+                if slot is not None:
+                    if not 0 <= slot < len(peers) or mapping[slot] != -1:
+                        raise ValueError("Invalid Peer L1 feed slot mapping.")
+                    mapping[slot] = peer
+            self._invalidated = np.empty(self._num_peers, dtype=np.int64)
             self._handle = self._lib.l1_feed_replica_start(
-                endpoint.encode(), session, *args
+                endpoint.encode(), session, *args, mapping.ctypes.data, self._num_peers
             )
+
+    def take_invalidations(self) -> list[int]:
+        n = self._lib.l1_replica_take_invalidations(
+            self._handle, self._invalidated.ctypes.data
+        )
+        return self._invalidated[:n].tolist() if n else []
 
     def generation(self, peer: int) -> int:
         return self._lib.l1_replica_generation(self._handle, peer)

@@ -107,7 +107,7 @@ struct Frame {
   uint64_t epoch, sequence, n, snapshot, generation, pin_window, capacity;
 };
 
-enum class FeedRecord : uint32_t { Frame, Invalidate };
+enum class FeedRecord : uint32_t { Frame, Invalidate, Heartbeat };
 struct Envelope {
   uint64_t magic = 0x4c31464545443031ULL;
   uint64_t session;

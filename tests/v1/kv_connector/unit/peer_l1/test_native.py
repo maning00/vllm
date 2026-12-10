@@ -1259,3 +1259,45 @@ def test_reader_backlog_overflow_closes_and_recovers_from_a_smaller_snapshot():
         for block in range(2, 8):
             owner.retire(block, RETIRE_UNPUBLISH_ONLY)
         wait_until(lambda: reader.query(keys)[:, 0].tolist() == [0] * 7 + [1, 1])
+
+
+def test_feed_heartbeat_and_silent_connection_masks_ready_peer():
+    endpoint, silent = (f"index/{uuid4().hex}" for _ in range(2))
+    with ExitStack() as stack:
+        relay = native.PlacementRelay(endpoint, [], credential=bytes(32))
+        stack.callback(relay.close)
+        heartbeat = stack.enter_context(
+            feed_reader(stack, endpoint, relay.session).makefile("rb")
+        )
+        assert struct.unpack("<QQII", heartbeat.read(24)) == (
+            0x4C31464545443031,
+            relay.session,
+            0,
+            2,
+        )
+
+        listener = stack.enter_context(
+            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        )
+        listener.bind("\0" + silent)
+        listener.listen()
+        listener.settimeout(5)
+        reader = PlacementReplica(
+            [("unused", 37, 1)], credential=bytes(32), feed=(silent, relay.session)
+        )
+        stack.callback(reader.close)
+        wire = stack.enter_context(listener.accept()[0])
+        wire.settimeout(5)
+        stream = stack.enter_context(wire.makefile("rb"))
+        assert stream.read(80) == control_header(Operation.SUBSCRIBE, relay.session)
+        key = struct.pack("<4Q", 11, 0, 0, 0)
+        wire.sendall(
+            struct.pack("<QQII", 0x4C31464545443031, relay.session, 0, 0)
+            + placement_frame(1, 1, 1, 2, 3, [(1, 11, 1)])
+        )
+        wait_until(lambda: reader.query([key]).all())
+        assert stream.read(1) == b""
+        assert not reader.query([key]).any()
+        assert reader.try_query_any([key]) is None
+        assert reader.take_invalidations() == [0]
+        assert reader.take_invalidations() == []

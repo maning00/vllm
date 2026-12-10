@@ -61,18 +61,19 @@ class Relay {
   std::vector<Slot> slots_;
   int listener_;
   std::atomic<bool> stop_{false};
-  std::exception_ptr error_;
+  ThreadError error_;
   std::thread thread_;
 
   static size_t packet_size(const Frame* frame) {
     return sizeof(Envelope) +
            (frame ? sizeof(Frame) + frame->n * sizeof(Event) : 0);
   }
-  Packet packet(uint32_t id, const Frame* frame, const Event* events) const {
+  Packet packet(uint32_t id, const Frame* frame, const Event* events,
+                FeedRecord empty = FeedRecord::Invalidate) const {
     Envelope envelope{};
     envelope.session = session_;
     envelope.slot = id;
-    envelope.kind = frame ? FeedRecord::Frame : FeedRecord::Invalidate;
+    envelope.kind = frame ? FeedRecord::Frame : empty;
     auto data = std::make_shared<std::vector<char>>(packet_size(frame));
     memcpy(data->data(), &envelope, sizeof(envelope));
     if (frame) {
@@ -83,8 +84,9 @@ class Relay {
     }
     return data;
   }
-  bool attach(Reader& reader) {
+  bool attach(Reader& reader, std::vector<Packet>& snapshots) {
     if (reader.request.epoch != session_ || reader.request.reader) return false;
+    if (snapshots.empty()) snapshots.resize(slots_.size());
     for (size_t id = 0; id < slots_.size(); ++id) {
       auto& slot = slots_[id];
       if (!slot.sequence) continue;
@@ -92,11 +94,14 @@ class Relay {
       frame.snapshot = 1;
       frame.n = slot.prefixes.size();
       if (packet_size(&frame) > backlog_ - reader.unsent) return false;
-      std::vector<Event> entries;
-      entries.reserve(frame.n);
-      for (auto prefix : slot.prefixes)
-        entries.push_back({frame.sequence, prefix, 1});
-      reader.enqueue(packet(id, &frame, entries.data()));
+      if (!snapshots[id]) {
+        std::vector<Event> entries;
+        entries.reserve(frame.n);
+        for (auto prefix : slot.prefixes)
+          entries.push_back({frame.sequence, prefix, 1});
+        snapshots[id] = packet(id, &frame, entries.data());
+      }
+      reader.enqueue(snapshots[id]);
     }
     reader.attached = true;
     return true;
@@ -122,16 +127,28 @@ class Relay {
   void run() noexcept {
     try {
       Subscribers<Reader> readers;
+      auto heartbeat = packet(0, nullptr, nullptr, FeedRecord::Heartbeat);
       while (!stop_.load()) {
         std::vector<pollfd> ready;
         readers.descriptors(listener_, ready);
         auto upstream = ready.size();
         for (auto& slot : slots_)
           ready.push_back(slot.upstream.socket.descriptor());
-        poll(ready.data(), ready.size(), kPollIntervalMs);
+        if (poll(ready.data(), ready.size(), kPollIntervalMs) < 0) {
+          if (errno == EINTR) continue;
+          throw std::system_error(errno, std::generic_category(),
+                                  "Peer L1 relay poll");
+        }
+        std::vector<Packet> snapshots;
         readers.service(
             ready, upstream, credential_, [&](int fd, Reader& reader) {
-              return (reader.attached || attach(reader)) && reader.flush(fd);
+              if (!reader.attached && !attach(reader, snapshots)) return false;
+              if (!reader.pending() && Clock::now() - reader.progress >=
+                                           std::chrono::milliseconds(250)) {
+                if (heartbeat->size() > backlog_) return false;
+                reader.enqueue(heartbeat);
+              }
+              return reader.flush(fd);
             });
         for (size_t id = 0; id < slots_.size(); ++id) {
           auto& slot = slots_[id];
@@ -150,7 +167,7 @@ class Relay {
         }
       }
     } catch (...) {
-      error_ = std::current_exception();
+      error_.capture();
     }
     close(listener_);
   }
@@ -160,9 +177,11 @@ class Relay {
         const uint64_t* limits, size_t n, const Credential* credential,
         size_t backlog)
       : backlog_(backlog), credential_(*credential), slots_(n) {
-    if (getentropy(&session_, sizeof(session_)))
-      throw std::system_error(errno, std::generic_category(),
-                              "Peer L1 feed session");
+    do {
+      if (getentropy(&session_, sizeof(session_)))
+        throw std::system_error(errno, std::generic_category(),
+                                "Peer L1 feed session");
+    } while (!session_);
     for (size_t i = 0; i < n; ++i) {
       slots_[i].epoch = epochs[i];
       slots_[i].limit = limits[i];
@@ -178,10 +197,10 @@ class Relay {
     }
   }
   uint64_t session() const { return session_; }
-  std::exception_ptr stop() {
+  void check_error() const { error_.check(); }
+  void stop() {
     stop_.store(true);
     if (thread_.joinable()) thread_.join();
-    return error_;
   }
   ~Relay() { stop(); }
 };

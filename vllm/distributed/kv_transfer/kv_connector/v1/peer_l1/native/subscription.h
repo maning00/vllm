@@ -98,7 +98,7 @@ class Subscription {
     retry_ = Clock::now() + std::chrono::milliseconds(50);
   }
   template <class Receive>
-  bool service(short revents, Receive receive) {
+  bool service(short revents, Receive receive, bool heartbeat = false) {
     if (fd_ < 0) return true;
     size_t budget = kIoBudgetBytes;
     if (revents & (POLLERR | POLLHUP | POLLNVAL)) return false;
@@ -107,6 +107,8 @@ class Subscription {
       return false;
     if ((revents & POLLIN) && !receive(fd_, budget, partial_)) return false;
     if (budget < kIoBudgetBytes) progress_ = Clock::now();
+    if (heartbeat && Clock::now() - progress_ > std::chrono::seconds(2))
+      return false;
     return (sent_ == sizeof(Request) && !partial_) ||
            Clock::now() - progress_ <= kSubscriptionStall;
   }
