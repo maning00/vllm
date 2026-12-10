@@ -158,8 +158,7 @@ def library():
         "owner_trim_reserve": [ptr, u64],
         "owner_reserve": [ptr],
         "owner_pending": [ptr],
-        "owner_take_stats": [ptr, ptr],
-        "owner_worker_stats": [ptr, ptr, size],
+        "owner_stop_stats": [ptr, ptr, ptr, size],
         "owner_refs": [ptr],
         "owner_wake_fd": [ptr],
         "owner_freeze": [ptr],
@@ -181,7 +180,7 @@ def library():
         "replica_first_misses": [ptr, ptr, ptr, size, u64, ptr],
         "replica_query_any": [ptr, ptr, size, ptr],
         "cleanup_start": [integer],
-        "cleanup_stop": [ptr],
+        "cleanup_stop": [ptr, ptr],
         "cleanup_drain": [ptr],
         "cleanup_pending": [ptr],
         "cleanup_counts": [ptr, ptr],
@@ -448,14 +447,15 @@ class NativeOwner:
         self._deferred_snapshot = int(self._absorbed[0])
         return self._absorbed[1:n].tolist()
 
-    def take_worker_tail(self, count: int) -> list[int]:
+    def close_with_stats(self, count: int) -> list[int]:
+        if not self._handle:
+            raise RuntimeError("Peer L1 handle is closed.")
         words = np.empty(count + (-count % 4), dtype=np.uint64)
-        n = self._lib.l1_owner_worker_stats(self._handle, words.ctypes.data, words.size)
+        handle, self._handle = self._handle, 0
+        n = self._lib.l1_owner_stop_stats(
+            handle, self._stats.ctypes.data, words.ctypes.data, words.size
+        )
         return words[:count].tolist() if n == words.size else []
-
-    def take_stats(self) -> dict[str, int]:
-        self._lib.l1_owner_take_stats(self._handle, self._stats.ctypes.data)
-        return self.absorb_stats()
 
     def absorb_stats(self) -> dict[str, int]:
         return dict(
@@ -738,6 +738,9 @@ class CleanupQueue:
 
     def collect(self, stats: "PeerL1Stats") -> None:
         self._lib.l1_cleanup_counts(self._handle, self._counts)
+        self._record_counts(stats)
+
+    def _record_counts(self, stats: "PeerL1Stats") -> None:
         drained, cancelled, tokens, pending = self._counts
         if pending != self._last_pending:
             stats.gauge(self._pending_metric, pending)
@@ -801,10 +804,12 @@ class CleanupQueue:
                             "Peer L1 cleanup drain timed out. outstanding_cleanups=%d",
                             remaining,
                         )
+            finally:
+                handle, self._handle = self._handle, 0
+                self._lib.l1_cleanup_stop(
+                    handle, self._counts if stats is not None else None
+                )
                 if stats is not None:
-                    self.collect(stats)
+                    self._record_counts(stats)
                     if self._last_pending or not stats.is_empty():
                         stats.gauge(self._pending_metric, self._last_pending)
-            finally:
-                self._lib.l1_cleanup_stop(self._handle)
-                self._handle = 0

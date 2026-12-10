@@ -144,7 +144,8 @@ def test_cleanup_receipt_distinguishes_retry_from_second_logical_release(
         cleanup(second, 4, 2)
         cleanup(first, 3, 3)
     assert owner.refs == 0
-    stats = owner.take_stats()
+    owner.close_with_stats(1)
+    stats = owner.absorb_stats()
     assert stats["owner_drained"] == stats["owner_cancelled"] == 1
     assert stats["owner_cleanup_without_pin"] == 1
     assert stats["owner_missing_pin"] == stats["owner_live_grants"] == 0

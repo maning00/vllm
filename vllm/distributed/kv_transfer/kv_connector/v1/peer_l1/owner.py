@@ -303,7 +303,7 @@ class PeerOwner:
 
     def close(self) -> None:
         if self.native is not None:
-            tail = self.native.take_worker_tail(len(WORKER_COUNTERS) + 1)
+            tail = self.native.close_with_stats(len(WORKER_COUNTERS) + 1)
             if tail:
                 self._stats.gauge("worker_pending_cleanups", tail.pop())
                 self._stats.aggregate(
@@ -317,8 +317,7 @@ class PeerOwner:
                         }
                     )
                 )
-            self._record_stats(self.native, self.native.take_stats())
-            self.native.close()
+            self._record_stats(self.native, self.native.absorb_stats())
             self.native = None
         if self.pool is not None:
             self.pool.lease_guard = None

@@ -115,15 +115,14 @@ int64_t l1_owner_complete_absorb(void* owner, uint64_t num_free_blocks,
     return 0;
   });
 }
-int64_t l1_owner_worker_stats(void* owner, uint64_t* out,
-                              size_t words) noexcept {
-  return checked(
-      [&] { return handle<Owner>(owner)->take_worker_stats(out, words); });
-}
-int64_t l1_owner_take_stats(void* owner, uint64_t* out) noexcept {
+int64_t l1_owner_stop_stats(void* owner, uint64_t* stats, uint64_t* tail,
+                            size_t words) noexcept {
   return checked([&] {
-    handle<Owner>(owner)->take_stats(out);
-    return 0;
+    std::unique_ptr<Owner> service(static_cast<Owner*>(owner));
+    if (!service) return size_t{0};
+    service->stop();
+    service->take_stats(stats);
+    return service->take_worker_stats(tail, words);
   });
 }
 int64_t l1_owner_pending(void* owner) noexcept {
@@ -278,9 +277,13 @@ int64_t l1_cleanup_counts(void* queue, uint64_t* out) noexcept {
 int64_t l1_cleanup_drain(void* queue) noexcept {
   return checked([&] { return handle<CleanupQueue>(queue)->drain(); });
 }
-int64_t l1_cleanup_stop(void* queue) noexcept {
+int64_t l1_cleanup_stop(void* queue, uint64_t* counts) noexcept {
   return checked([&] {
-    delete static_cast<CleanupQueue*>(queue);
+    std::unique_ptr<CleanupQueue> service(static_cast<CleanupQueue*>(queue));
+    if (service && counts) {
+      service->stop();
+      service->take_counts(counts);
+    }
     return 0;
   });
 }

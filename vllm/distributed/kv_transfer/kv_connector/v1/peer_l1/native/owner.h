@@ -738,10 +738,13 @@ class Owner {
       throw;
     }
   }
-  ~Owner() {
+  void stop() {
     subscription_stop_.store(true);
     if (subscription_thread_.joinable()) subscription_thread_.join();
     server_.reset();
+  }
+  ~Owner() {
+    stop();
     close(subscription_fd_);
     close(wake_);
   }

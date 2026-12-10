@@ -45,10 +45,13 @@ class CleanupQueue {
       throw;
     }
   }
-  ~CleanupQueue() {
+  void stop() {
     stop_.store(true);
     signal_eventfd(wake_);
     if (thread_.joinable()) thread_.join();
+  }
+  ~CleanupQueue() {
+    stop();
     close(wake_);
     pending_nodes_.clear();
     auto* node = head_.exchange(nullptr);
