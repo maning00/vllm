@@ -15,7 +15,8 @@ from time import monotonic
 import msgspec
 import zmq
 
-from vllm.logger import init_logger
+from vllm.config.logging import LoggingConfig
+from vllm.logger import configure_logging_if_needed, init_logger
 
 from .config import _MAX_SEEDS, PeerL1Config, tcp_address
 from .data import PeerMemory
@@ -36,7 +37,7 @@ from .registry import (
     fetch_manifest,
 )
 
-logger = init_logger(__name__)
+logger = init_logger("vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.index")
 
 
 @dataclass(frozen=True)
@@ -261,6 +262,7 @@ class IndexResolver(ReplicaResolver):
 
 
 def main() -> None:
+    configure_logging_if_needed(LoggingConfig())
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--endpoint", required=True)
     parser.add_argument("--shared-secret-env", required=True)
